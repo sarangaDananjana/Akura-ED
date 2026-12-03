@@ -26,7 +26,7 @@ class Command(BaseCommand):
         # A failed opt-out updates this timestamp, so later cancellations get a turn.
         pending = Subscription.objects.filter(
             status=Subscription.Status.CANCEL_PENDING, renewal_enabled=False,
-        ).order_by('updated_at', 'pk')
+        ).exclude(subscriber_id='').order_by('updated_at', 'pk')
         for subscription_id in pending.values_list('pk', flat=True)[:limit]:
             cancel_subscription(subscription_id)
 

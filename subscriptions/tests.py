@@ -1,4 +1,5 @@
 from datetime import timedelta
+import os
 from unittest.mock import Mock, patch
 import requests
 from django.contrib.auth import get_user_model
@@ -7,6 +8,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 from .models import Subscription, OtpChallenge, Charge, ProviderNotification
+from .client import ProviderError
 from .services import charge_if_due
 
 
@@ -86,6 +88,20 @@ class SubscriptionFlowTests(TestCase):
         self.assertEqual(self.otp_request(consent=False).status_code, 400)
         self.assertEqual(self.calls, [])
 
+    def test_unusable_provider_verification_response_is_logged_without_subscriber_id(self):
+        challenge = self.otp_request().data['challenge_id']
+        with patch('subscriptions.client.IdeamartClient.post', return_value={
+            'statusCode': 'S1000', 'subscriptionStatus': 'REGISTERED',
+            'subscriberId': 'private-subscriber-value',
+        }), self.assertLogs('subscriptions.client', 'WARNING') as logs:
+            response = self.verify(challenge)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn('subscription_status=REGISTERED valid_subscriber=False', logs.output[0])
+        self.assertNotIn('private-subscriber-value', logs.output[0])
+        self.assertIsNone(Subscription.objects.get().user_id)
+        self.assertFalse(Charge.objects.exists())
+
     def test_stale_price_version_requires_new_consent(self):
         self.assertEqual(self.otp_request(plan_version='daily-lkr-6.00-v1').status_code, 409)
         self.assertEqual(self.calls, [])
@@ -146,25 +162,95 @@ class SubscriptionFlowTests(TestCase):
         self.assertEqual(len(self.debit_calls()), 1)
 
     def test_returning_subscriber_uses_hashed_sms_code_and_no_duplicate_charge(self):
-        sub = self.registered()
-        with patch('subscriptions.services.secrets.randbelow', return_value=123456):
+        sub = self.registered(paid=False)
+        with patch('subscriptions.services.generate_otp_code', return_value='123456'), \
+             patch('subscriptions.services.send_text_login_sms', return_value=True) as sms:
             response = self.otp_request()
+        sms.assert_called_once_with(sub.phone_number, '123456')
         challenge = OtpChallenge.objects.get(pk=response.data['challenge_id'])
-        self.assertEqual(challenge.mode, 'login')
+        self.assertEqual(challenge.mode, 'text_login')
+        self.assertEqual(response.data['purpose'], 'login')
         self.assertNotEqual(challenge.otp_digest, '123456')
         result = self.verify(challenge.pk)
         self.assertEqual(result.status_code, 200)
-        self.assertFalse(self.debit_calls())
-        self.assertTrue(any(url.endswith('/sms/send') for url, _ in self.calls))
-        self.assertFalse(any(url.endswith('/otp/request') for url, _ in self.calls))
+        self.assertEqual(result.data['user']['id'], self.user.pk)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(Charge.objects.exists())
 
-    def test_unknown_already_registered_number_does_not_authenticate(self):
-        from .client import ProviderError
-        with patch('subscriptions.client.IdeamartClient.request_otp', side_effect=ProviderError('E1351')):
+    def test_already_registered_unlinked_number_can_sign_in_only_after_text_otp(self):
+        with patch('subscriptions.client.IdeamartClient.request_otp', side_effect=ProviderError('E1351')), \
+             patch('subscriptions.services.generate_otp_code', return_value='123456'), \
+             patch('subscriptions.services.send_text_login_sms', return_value=True) as sms:
             result = self.otp_request()
-        self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.status_code, 200)
+        sms.assert_called_once_with('94771234567', '123456')
+        self.assertNotIn('access', result.data)
+        self.assertEqual(result.data['purpose'], 'login')
         self.assertIsNone(Subscription.objects.get().user_id)
+        challenge = result.data['challenge_id']
+        response = self.verify(challenge)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['created_account'])
+        self.assertFalse(response.data['subscription']['has_access'])
+        self.assertTrue(response.data['subscription']['provider_link_required'])
+        self.assertFalse(response.data['subscription']['renewal_enabled'])
+        self.assertEqual(self.verify(challenge).status_code, 400)
+        self.assertFalse(Charge.objects.exists())
+
+    @override_settings(IDEAMART_ENABLED=False)
+    def test_separate_login_reissues_jwts_even_if_ideamart_is_disabled(self):
+        sub = self.registered()
+        with patch('subscriptions.services.generate_otp_code', return_value='123456'), \
+             patch('subscriptions.services.send_text_login_sms', return_value=True):
+            response = self.client.post('/api/subscriptions/otp/login/request/',
+                                        {'phone_number': sub.phone_number}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        payload = {'challenge_id': response.data['challenge_id'], 'otp': '123456'}
+        result = self.client.post('/api/subscriptions/otp/login/verify/', payload, format='json')
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertTrue(result.data['subscription']['has_access'])
+        self.assertTrue(result.data['refresh'])
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + result.data['access'])
+        self.assertEqual(self.client.get('/api/users/auth/me/').status_code, 200)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(Charge.objects.exists())
+
+    def test_separate_login_rejects_a_registration_otp_without_consuming_it(self):
+        challenge = self.otp_request().data['challenge_id']
+        payload = {'challenge_id': challenge, 'otp': '123456'}
+        self.assertEqual(self.client.post('/api/subscriptions/otp/login/verify/', payload, format='json').status_code, 400)
+        self.assertEqual(OtpChallenge.objects.get(pk=challenge).attempts, 0)
         self.assertFalse(self.debit_calls())
+
+    def test_textlk_request_uses_gamekade_protocol_and_checks_response_body(self):
+        sub = self.registered()
+        textlk_reply = Mock(status_code=200)
+        textlk_reply.json.return_value = {'status': 'error'}
+        with patch.dict(os.environ, {'TEXT_LK_API_KEY': 'test-text-key', 'TEXT_LK_SENDER_ID': 'One Mind'}), \
+             patch('users.utils.requests.post', return_value=textlk_reply) as post:
+            response = self.client.post('/api/subscriptions/otp/login/request/',
+                                        {'phone_number': sub.phone_number}, format='json')
+        self.assertEqual(response.status_code, 503)
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], 'https://app.text.lk/api/v3/sms/send')
+        self.assertEqual(kwargs['headers']['Authorization'], 'Bearer test-text-key')
+        self.assertEqual(kwargs['json']['recipient'], sub.phone_number)
+        self.assertEqual(kwargs['json']['sender_id'], 'One Mind')
+        self.assertLessEqual(OtpChallenge.objects.get().expires_at, timezone.now())
+
+    def test_unlinked_registered_login_keeps_code_if_sms_response_is_lost(self):
+        with patch.dict(os.environ, {'TEXT_LK_API_KEY': 'test-text-key'}), \
+             patch('subscriptions.services.generate_otp_code', return_value='123456'), \
+             patch('subscriptions.services.IdeamartClient.get_status',
+                   return_value={'subscriptionStatus': 'REGISTERED'}) as provider, \
+             patch('users.utils.requests.post', side_effect=requests.ReadTimeout):
+            response = self.client.post('/api/subscriptions/otp/login/request/',
+                                        {'phone_number': '0771234567'}, format='json')
+        provider.assert_called_once_with('tel:94771234567')
+        self.assertEqual(response.status_code, 202)
+        self.assertTrue(response.data['delivery_pending'])
+        self.assertEqual(self.verify(response.data['challenge_id']).status_code, 200)
+        self.assertFalse(Charge.objects.exists())
 
     def test_timed_out_debit_is_held_and_never_retried_blindly(self):
         original = self.provider
@@ -208,6 +294,9 @@ class SubscriptionFlowTests(TestCase):
 
     def test_sms_send_failure_for_the_destination_creates_no_challenge(self):
         sub = self.registered()
+        sub.renewal_enabled = False
+        sub.save(update_fields=['renewal_enabled'])
+        self.client.force_authenticate(self.user)
         with patch('subscriptions.client.IdeamartClient.post', return_value={
             'statusCode': 'S1000',
             'destinationResponses': [{'address': sub.subscriber_id, 'statusCode': 'E1332'}],

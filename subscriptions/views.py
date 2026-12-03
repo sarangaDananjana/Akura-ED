@@ -16,8 +16,8 @@ from users.serializers import CustomTokenObtainPairSerializer, UserSerializer
 from .client import current_plan, is_placeholder, IdeamartClient, ProviderError
 from .models import Subscription, OtpChallenge, Charge, ProviderNotification
 from .permissions import has_learning_access
-from .serializers import OtpRequestSerializer, OtpVerifySerializer
-from .services import request_otp, verify_otp, charge_if_due, cancel_subscription, has_current_renewal, FlowError
+from .serializers import OtpRequestSerializer, OtpVerifySerializer, PhoneLoginRequestSerializer
+from .services import request_otp, request_phone_login, verify_otp, charge_if_due, cancel_subscription, has_current_renewal, FlowError
 
 
 def subscription_snapshot(user):
@@ -32,6 +32,7 @@ def subscription_snapshot(user):
         'has_access': has_learning_access(user),
         'access_exempt': bool(user.is_staff or user.role in ('teacher', 'admin')),
         'provider_registered': sub.provider_registered if sub else False,
+        'provider_link_required': bool(sub and sub.provider_registered and not sub.subscriber_id),
         'renewal_enabled': renewing,
         'paid_through': sub.paid_through if sub else None,
         'next_billing_at': sub.next_billing_at if renewing else None,
@@ -76,13 +77,31 @@ class OtpRequestView(APIView):
         data = serializer.validated_data
         challenge = request_otp(data['phone_number'], data['plan_version'],
                                 {key: data[key] for key in ('client', 'device', 'os')}, request.user)
-        sub = challenge.subscription
-        returning = challenge.mode == OtpChallenge.Mode.LOGIN and has_current_renewal(sub, current_plan())
-        return Response({'challenge_id': str(challenge.pk), 'expires_at': challenge.expires_at,
-                         'resend_after_seconds': settings.IDEAMART_OTP_COOLDOWN_SECONDS,
-                         'phone_number': sub.masked_phone,
-                         'purpose': 'login' if returning else 'subscribe',
-                         'amount': str(challenge.consent_amount), 'currency': 'LKR', 'interval': 'day'})
+        return otp_response(challenge)
+
+
+def otp_response(challenge):
+    login = challenge.mode == OtpChallenge.Mode.TEXT_LOGIN
+    pending = getattr(challenge, 'delivery_pending', False)
+    data = {'challenge_id': str(challenge.pk), 'expires_at': challenge.expires_at,
+            'resend_after_seconds': settings.IDEAMART_OTP_COOLDOWN_SECONDS,
+            'phone_number': challenge.subscription.masked_phone,
+            'purpose': 'login' if login else 'subscribe', 'delivery_pending': pending}
+    if not login:
+        data.update(amount=str(challenge.consent_amount), currency='LKR', interval='day')
+    return Response(data, status=202 if pending else 200)
+
+
+class PhoneLoginRequestView(APIView):
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'subscription_otp'
+
+    def post(self, request):
+        serializer = PhoneLoginRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return otp_response(request_phone_login(serializer.validated_data['phone_number']))
 
 
 class OtpVerifyView(APIView):
@@ -90,15 +109,20 @@ class OtpVerifyView(APIView):
     authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = 'subscription_verify'
+    login_only = False
 
     def post(self, request):
         serializer = OtpVerifySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user, sub, charge, created_account = verify_otp(**serializer.validated_data)
+        user, _, _, created_account = verify_otp(**serializer.validated_data, login_only=self.login_only)
         token = CustomTokenObtainPairSerializer.get_token(user)
         return Response({'access': str(token.access_token), 'refresh': str(token),
                          'user': UserSerializer(user, context={'request': request}).data,
                          'subscription': subscription_snapshot(user), 'created_account': created_account})
+
+
+class PhoneLoginVerifyView(OtpVerifyView):
+    login_only = True
 
 
 class SubscriptionView(APIView):

@@ -56,6 +56,7 @@ class OtpChallenge(models.Model):
     class Mode(models.TextChoices):
         PROVIDER = 'provider', 'Ideamart registration OTP'
         LOGIN = 'login', 'Returning subscriber sign-in OTP'
+        TEXT_LOGIN = 'text_login', 'Text.lk phone sign-in OTP'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     subscription = models.ForeignKey(Subscription, related_name='challenges', on_delete=models.CASCADE)

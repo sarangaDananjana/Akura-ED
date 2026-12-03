@@ -75,7 +75,13 @@ Only eligible renewals count toward a worker batch. Payments awaiting confirmati
 5. Only `S1000` with the matching external transaction ID and an internal transaction ID grants paid access.
 6. Further sign-ins within the paid period do not debit again. The server worker handles future daily renewals.
 
-Ideamart registration OTP returns `E1351` for already registered numbers; that response does not prove ownership. Known returning subscribers receive a separate app-generated sign-in OTP through `/sms/send`, stored as a password hash, and their provider status is checked before sign-in. An unknown registered number needs recovery of its provider mapping; the server never issues a token based only on `E1351`.
+### Returning phone sign-in
+
+Use **Already registered? Sign in** when the JWT refresh token has expired. The app requests a five-minute Text.lk code through `/api/subscriptions/otp/login/request/` and verifies it through `/api/subscriptions/otp/login/verify/`. A valid code issues a new access and refresh token. Existing members keep their account and confirmed paid period. Sign-in leaves billing and consent alone.
+
+Ideamart registration OTP can return `E1351` for an already registered number. The app switches to the Text.lk sign-in code. If the number has no Exam Podda account yet, SMS verification creates a student account with free access. Paid access requires a verified Ideamart subscriber link and a confirmed payment. Use **Get subscription help** to recover a missing link.
+
+Set the server-only `TEXT_LK_API_KEY` to the key used by GameKade and set `TEXT_LK_SENDER_ID="One Mind"` or the approved sender ID for that key. The same key also supports legacy password recovery. Deploy the updated backend and run its migrations before distributing the updated Flutter app. On Compose, `docker compose up -d --build web billing callbacks` applies the migration at web startup.
 
 Registration challenges expire locally after ten minutes and returning-user codes after five minutes. Both permit three attempts. The phone cooldown is one minute. Sinhala and English error messages are selected from the app's language header.
 

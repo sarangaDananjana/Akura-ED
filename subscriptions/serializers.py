@@ -1,8 +1,11 @@
 from rest_framework import serializers
 
 
-class OtpRequestSerializer(serializers.Serializer):
+class PhoneLoginRequestSerializer(serializers.Serializer):
     phone_number = serializers.CharField(max_length=24)
+
+
+class OtpRequestSerializer(PhoneLoginRequestSerializer):
     consent = serializers.BooleanField()
     plan_version = serializers.CharField(max_length=100)
     device = serializers.CharField(max_length=160, default='Android device')

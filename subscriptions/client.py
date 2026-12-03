@@ -108,9 +108,27 @@ class IdeamartClient:
         return result
 
     def verify_otp(self, reference, otp):
-        result = self.post('/subscription/otp/verify', {'referenceNo': reference, 'otp': otp})
-        self.require_success(result)
-        if result.get('subscriptionStatus') != 'REGISTERED' or not str(result.get('subscriberId', '')).startswith('tel:'):
+        try:
+            result = self.require_success(self.post('/subscription/otp/verify', {
+                'referenceNo': reference, 'otp': otp,
+            }))
+        except ProviderError as error:
+            if error.code not in ('E1850', 'E1851', 'E1852'):
+                safe_code = error.code if (
+                    error.code in ('transport_error', 'invalid_response') or re.fullmatch(r'E[0-9]{4}', error.code)
+                ) else 'unclassified'
+                cause = error.__cause__
+                logger.warning('Ideamart OTP verification failed: code=%s cause=%s',
+                               safe_code, type(cause).__name__ if cause else 'provider_response')
+            raise
+
+        status = result.get('subscriptionStatus')
+        subscriber = result.get('subscriberId')
+        valid_subscriber = isinstance(subscriber, str) and subscriber.startswith('tel:') and len(subscriber) > 4
+        if status != 'REGISTERED' or not valid_subscriber:
+            safe_status = status if status in ('REGISTERED', 'UNREGISTERED', 'PENDING', 'CHARGE') else 'missing_or_other'
+            logger.warning('Ideamart OTP verification returned S1000: subscription_status=%s valid_subscriber=%s',
+                           safe_status, valid_subscriber)
             raise ProviderError('invalid_response', uncertain=True)
         return result
 

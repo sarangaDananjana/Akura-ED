@@ -8,6 +8,7 @@ from django.contrib.auth.hashers import make_password, check_password
 from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import APIException
+from users.utils import generate_otp_code, send_text_login_sms, SmsDeliveryUncertain
 from .client import IdeamartClient, ProviderError, BillingUnavailable, current_plan, is_definitive_debit_failure
 from .models import Subscription, OtpChallenge, Charge
 from .messages import local_message
@@ -33,18 +34,11 @@ def has_current_renewal(sub, plan):
             and sub.daily_amount == Decimal(plan['amount']))
 
 
-def request_otp(phone, plan_version, metadata, user=None):
-    client = IdeamartClient()
-    client.ensure_configured()
-    plan = current_plan()
-    if plan_version != plan['version']:
-        raise FlowError('The subscription details changed. Review the daily price and try again.', 'plan_changed', 409)
-    phone = normalize_phone(phone)
+def _reserve_otp_request(phone, linked_user=None):
     now = timezone.now()
     with transaction.atomic():
         sub, _ = Subscription.objects.get_or_create(phone_number=phone)
         sub = Subscription.objects.select_for_update().get(pk=sub.pk)
-        linked_user = user if user and user.is_authenticated else None
         if sub.user_id and not sub.user.is_active:
             raise FlowError('This account is unavailable. Contact support for help.', 'account_unavailable', 403)
         if linked_user:
@@ -58,14 +52,28 @@ def request_otp(phone, plan_version, metadata, user=None):
                 raise FlowError('Please wait a minute before requesting another code.', 'otp_cooldown', 429)
         sub.last_otp_requested_at = now
         sub.save(update_fields=['last_otp_requested_at', 'updated_at'])
+    return sub
+
+
+def request_otp(phone, plan_version, metadata, user=None):
+    client = IdeamartClient()
+    client.ensure_configured()
+    plan = current_plan()
+    if plan_version != plan['version']:
+        raise FlowError('The subscription details changed. Review the daily price and try again.', 'plan_changed', 409)
+    phone = normalize_phone(phone)
+    linked_user = user if user and user.is_authenticated else None
+    sub = _reserve_otp_request(phone, linked_user)
 
     challenge = OtpChallenge(
         subscription=sub, linked_user=linked_user,
         consent_version=plan['version'], consent_amount=Decimal(plan['amount']),
-        expires_at=now + timedelta(seconds=settings.IDEAMART_OTP_TTL_SECONDS),
+        expires_at=timezone.now() + timedelta(seconds=settings.IDEAMART_OTP_TTL_SECONDS),
     )
     try:
         if sub.provider_registered and sub.subscriber_id and sub.user_id:
+            if not linked_user or has_current_renewal(sub, plan):
+                return _request_text_code(sub)
             _send_sign_in_code(client, challenge, sub)
         else:
             try:
@@ -73,17 +81,66 @@ def request_otp(phone, plan_version, metadata, user=None):
                 challenge.provider_reference = response['referenceNo']
             except ProviderError as error:
                 if error.code == 'E1351' and sub.subscriber_id and sub.user_id:
+                    if not linked_user or has_current_renewal(sub, plan):
+                        return _request_text_code(sub)
                     _send_sign_in_code(client, challenge, sub)
                 elif error.code == 'E1351':
-                    # Registration OTP cannot authenticate a returning subscriber.
-                    # Never issue a token or charge based only on this response.
-                    raise FlowError('This number is already registered. Sign in to your existing account or contact support.',
-                                    'registered_number_needs_recovery', 409)
+                    if linked_user and sub.user_id == linked_user.pk and not sub.subscriber_id:
+                        raise FlowError('Your Ideamart registration still needs to be linked. Contact support for help.',
+                                        'registered_number_needs_recovery', 409)
+                    return _request_text_code(sub, linked_user=linked_user, registered=True)
                 else:
                     raise
     except ProviderError as error:
         raise FlowError('The mobile network could not send your code. Check your number and try again.', 'otp_delivery_failed', 503) from error
     challenge.save()
+    return challenge
+
+
+def request_phone_login(phone):
+    sub = _reserve_otp_request(normalize_phone(phone))
+    registered = sub.provider_registered
+    if not sub.user_id and not registered:
+        try:
+            result = IdeamartClient().get_status('tel:' + sub.phone_number)
+        except ProviderError as error:
+            if error.code not in ('E1356', 'E1365'):
+                raise FlowError('Could not check your Ideamart registration. Try again later.',
+                                'verification_unavailable', 503) from error
+        else:
+            registered = result.get('subscriptionStatus') == 'REGISTERED'
+        if not registered:
+            raise FlowError('Start your subscription to register this number.', 'no_subscription', 404)
+    return _request_text_code(sub, registered=registered)
+
+
+def _check_text_login_user(user):
+    if user and (not user.is_active or user.is_staff or user.is_superuser or user.role != 'student'):
+        raise FlowError('This account is unavailable for phone sign-in.', 'account_unavailable', 403)
+
+
+def _request_text_code(sub, linked_user=None, registered=False):
+    _check_text_login_user(sub.user or linked_user)
+    otp = generate_otp_code()
+    with transaction.atomic():
+        sub = Subscription.objects.select_for_update().get(pk=sub.pk)
+        if registered and not sub.subscriber_id and not sub.provider_registered:
+            sub.provider_registered = True
+            sub.save(update_fields=['provider_registered', 'updated_at'])
+        challenge = OtpChallenge.objects.create(
+            subscription=sub, linked_user=linked_user, mode=OtpChallenge.Mode.TEXT_LOGIN,
+            otp_digest=make_password(otp), consent_amount=Decimal('0.00'), consent_version='',
+            expires_at=timezone.now() + timedelta(seconds=settings.IDEAMART_LOGIN_OTP_TTL_SECONDS),
+        )
+    try:
+        sent = send_text_login_sms(sub.phone_number, otp)
+    except SmsDeliveryUncertain:
+        challenge.delivery_pending = True
+    else:
+        if not sent:
+            challenge.expires_at = timezone.now()
+            challenge.save(update_fields=['expires_at'])
+            raise FlowError('Could not send your sign-in code. Try again in a minute.', 'otp_delivery_failed', 503)
     return challenge
 
 
@@ -95,25 +152,32 @@ def _send_sign_in_code(client, challenge, sub):
     challenge.expires_at = timezone.now() + timedelta(seconds=settings.IDEAMART_LOGIN_OTP_TTL_SECONDS)
 
 
-def verify_otp(challenge_id, otp):
-    plan = current_plan()
+def verify_otp(challenge_id, otp, login_only=False):
     # Attempts are committed before the provider call, including incorrect codes.
     with transaction.atomic():
         try:
-            challenge = OtpChallenge.objects.select_for_update().select_related('subscription').get(pk=challenge_id)
+            challenge = OtpChallenge.objects.select_for_update().get(pk=challenge_id)
         except (OtpChallenge.DoesNotExist, ValueError):
             raise FlowError('This code request was not found. Request a new code.', 'invalid_challenge')
+        text_login = challenge.mode == OtpChallenge.Mode.TEXT_LOGIN
+        if login_only and not text_login:
+            raise FlowError('Request a phone sign-in code.', 'invalid_challenge')
         if challenge.verified_at:
             raise FlowError('This code has already been used. Request a new sign-in code.', 'otp_used')
         if challenge.expires_at <= timezone.now():
             raise FlowError('Your code expired. Request a new one.', 'otp_expired')
-        if challenge.consent_version != plan['version'] or challenge.consent_amount != Decimal(plan['amount']):
-            raise FlowError('The subscription details changed. Review the daily price and request a new code.',
-                            'plan_changed', 409)
+        if not text_login:
+            plan = current_plan()
+            if challenge.consent_version != plan['version'] or challenge.consent_amount != Decimal(plan['amount']):
+                raise FlowError('The subscription details changed. Review the daily price and request a new code.',
+                                'plan_changed', 409)
         if challenge.attempts >= 3:
             raise FlowError('You have used all three attempts. Request a new code.', 'otp_attempts_exceeded', 429)
         challenge.attempts += 1
         challenge.save(update_fields=['attempts'])
+
+    if text_login:
+        return _verify_text_code(challenge, otp)
 
     with transaction.atomic():
         challenge = OtpChallenge.objects.select_for_update().select_related('subscription').get(pk=challenge_id)
@@ -136,6 +200,7 @@ def verify_otp(challenge_id, otp):
                 'E1850': ('That code is incorrect. Check your SMS and try again.', 'invalid_otp', 400),
                 'E1851': ('Your code expired. Request a new one.', 'otp_expired', 400),
                 'E1852': ('You have used all three attempts. Request a new code.', 'otp_attempts_exceeded', 429),
+                'E1351': ('This number is already registered. Go back and choose phone sign-in.', 'already_registered_sign_in', 409),
             }
             detail, code, status_code = messages.get(error.code, (
                 'The mobile network could not verify your code. Please try again later.', 'verification_unavailable', 503,
@@ -169,6 +234,35 @@ def verify_otp(challenge_id, otp):
     charge = charge_if_due(sub.pk)
     sub.refresh_from_db()
     return user, sub, charge, created_account
+
+
+def _verify_text_code(challenge, otp):
+    if not check_password(otp, challenge.otp_digest):
+        raise FlowError('That code is incorrect. Check your SMS and try again.', 'invalid_otp')
+    with transaction.atomic():
+        sub = Subscription.objects.select_for_update().get(pk=challenge.subscription_id)
+        latest = sub.challenges.filter(mode=OtpChallenge.Mode.TEXT_LOGIN).order_by('-created_at', '-pk').first()
+        if latest is None or latest.pk != challenge.pk or latest.verified_at:
+            raise FlowError('This code has already been used. Request a new sign-in code.', 'otp_used')
+        if latest.expires_at <= timezone.now():
+            raise FlowError('Your code expired. Request a new one.', 'otp_expired')
+        user = sub.user or latest.linked_user
+        _check_text_login_user(user)
+        created_account = user is None
+        if created_account:
+            user = get_user_model().objects.create_user(username='student_' + secrets.token_hex(8),
+                                                       phone_number=sub.phone_number, role='student')
+        if not sub.user_id:
+            if Subscription.objects.filter(user=user).exclude(pk=sub.pk).exists():
+                raise FlowError('Your account already has a linked number.', 'account_linked', 409)
+            sub.user = user
+            sub.save(update_fields=['user', 'updated_at'])
+            if user.phone_number != sub.phone_number:
+                user.phone_number = sub.phone_number
+                user.save(update_fields=['phone_number'])
+        latest.verified_at = timezone.now()
+        latest.save(update_fields=['verified_at'])
+    return user, sub, None, created_account
 
 
 def charge_if_due(subscription_id, explicit_retry=False):
