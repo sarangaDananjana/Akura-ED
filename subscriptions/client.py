@@ -1,0 +1,148 @@
+from decimal import Decimal, InvalidOperation
+import logging
+import re
+from urllib.parse import urlparse
+import requests
+from django.conf import settings
+from rest_framework.exceptions import APIException
+from django.utils.translation import get_language
+
+
+logger = logging.getLogger(__name__)
+
+
+class BillingUnavailable(APIException):
+    status_code = 503
+    default_detail = 'Mobile subscriptions are temporarily unavailable. Please try again later.'
+    default_code = 'billing_unavailable'
+
+    def __init__(self, detail=None, code=None):
+        if detail is None and (get_language() or '').startswith('si'):
+            detail = 'ජංගම දායකත්ව සේවාව තාවකාලිකව ලබාගත නොහැක. පසුව නැවත උත්සාහ කරන්න.'
+        super().__init__(detail, code)
+
+
+class ProviderError(Exception):
+    def __init__(self, code, detail='', uncertain=False):
+        self.code = code
+        self.detail = str(detail)[:512]
+        self.uncertain = uncertain
+        super().__init__(code)
+
+
+def is_placeholder(value):
+    return not value or str(value).upper().startswith(('YOUR_', 'PLACEHOLDER', 'REPLACE_'))
+
+
+def is_definitive_debit_failure(code):
+    # These provider codes can leave the debit outcome unresolved.
+    return bool(re.fullmatch(r'E[0-9]{4}', code)) and code not in {
+        'E1308', 'E1360', 'E1363', 'E1376', 'E1379',
+    }
+
+
+def current_plan():
+    try:
+        amount = Decimal(settings.IDEAMART_DAILY_AMOUNT).quantize(Decimal('0.01'))
+        if not amount.is_finite() or amount <= 0:
+            raise InvalidOperation
+    except (InvalidOperation, ValueError):
+        raise BillingUnavailable()
+    return {
+        'name': 'Podda +', 'amount': str(amount), 'currency': 'LKR',
+        'interval': 'day', 'interval_hours': 24,
+        'version': f'daily-lkr-{amount}-v1',
+        'description': 'All subjects, flashcards and exam practice. Renews daily until cancelled.',
+        'supported_networks': ['Dialog', 'Airtel', 'Hutch'],
+    }
+
+
+class IdeamartClient:
+    def ensure_configured(self):
+        if not settings.IDEAMART_ENABLED or any(is_placeholder(value) for value in (
+            settings.IDEAMART_APP_ID, settings.IDEAMART_PASSWORD,
+            settings.IDEAMART_APP_CODE, settings.IDEAMART_CALLBACK_TOKEN,
+        )):
+            raise BillingUnavailable()
+        parsed = urlparse(settings.IDEAMART_BASE_URL)
+        if parsed.scheme != 'https' or parsed.hostname not in ('api.ideamart.io', 'api.dialog.lk'):
+            raise BillingUnavailable()
+
+    def post(self, path, payload):
+        self.ensure_configured()
+        data = {'applicationId': settings.IDEAMART_APP_ID, 'password': settings.IDEAMART_PASSWORD, **payload}
+        try:
+            response = requests.post(
+                settings.IDEAMART_BASE_URL.rstrip('/') + path,
+                json=data, timeout=settings.IDEAMART_TIMEOUT_SECONDS,
+                headers={'Content-Type': 'application/json'}, allow_redirects=False,
+            )
+            response.raise_for_status()
+            result = response.json()
+            if not isinstance(result, dict) or not isinstance(result.get('statusCode'), str):
+                raise ValueError('Invalid provider response')
+            code = result['statusCode']
+            if code in ('E1303', 'E1304', 'E1309', 'E1313', 'E1328', 'E1336', 'E1343', 'E1381'):
+                logger.warning('Ideamart provisioning response for %s: %s', path, code)
+            return result
+        except (requests.RequestException, ValueError) as error:
+            # An uncertain debit is never retried automatically: the provider may have charged it.
+            raise ProviderError('transport_error', uncertain=True) from error
+
+    @staticmethod
+    def require_success(result):
+        if result.get('statusCode') != 'S1000':
+            raise ProviderError(result.get('statusCode', 'invalid_response'), result.get('statusDetail', ''))
+        return result
+
+    def request_otp(self, phone, application_hash, metadata):
+        app_code = (settings.IDEAMART_WEB_APP_CODE if metadata.get('client') in ('WebSite', 'DESKTOP')
+                    else settings.IDEAMART_APP_CODE)
+        result = self.post('/subscription/otp/request', {
+            'subscriberId': 'tel:' + phone, 'applicationHash': application_hash,
+            'applicationMetaData': {**metadata, 'appCode': app_code},
+        })
+        self.require_success(result)
+        if not result.get('referenceNo'):
+            raise ProviderError('invalid_response', uncertain=True)
+        return result
+
+    def verify_otp(self, reference, otp):
+        result = self.post('/subscription/otp/verify', {'referenceNo': reference, 'otp': otp})
+        self.require_success(result)
+        if result.get('subscriptionStatus') != 'REGISTERED' or not str(result.get('subscriberId', '')).startswith('tel:'):
+            raise ProviderError('invalid_response', uncertain=True)
+        return result
+
+    def send_login_otp(self, subscriber_id, otp):
+        response = self.require_success(self.post('/sms/send', {
+            'destinationAddresses': [subscriber_id],
+            'message': f'Your Exam Podda sign-in code is {otp}. Valid for 5 minutes. Do not share this code.',
+        }))
+        destinations = response.get('destinationResponses')
+        if isinstance(destinations, list):
+            destination = next((item for item in destinations if isinstance(item, dict)
+                                and item.get('address') == subscriber_id), None)
+            self.require_success(destination or {})
+        return response
+
+    def unsubscribe(self, subscriber_id):
+        result = self.require_success(self.post('/subscription/send', {
+            'version': '1.0', 'action': '0', 'subscriberId': subscriber_id,
+        }))
+        if result.get('subscriptionStatus') != 'UNREGISTERED':
+            raise ProviderError('cancel_pending', uncertain=True)
+        return result
+
+    def get_status(self, subscriber_id):
+        return self.require_success(self.post('/subscription/getStatus', {'subscriberId': subscriber_id}))
+
+    def debit(self, charge):
+        payload = {
+            'subscriberId': charge.subscription.subscriber_id,
+            'externalTrxId': charge.external_transaction_id,
+            'paymentInstrument': 'MobileAccount', 'amount': str(charge.amount), 'currency': 'LKR',
+        }
+        if not is_placeholder(settings.IDEAMART_ACCOUNT_ID):
+            payload['accountId'] = settings.IDEAMART_ACCOUNT_ID
+        return self.post('/caas/direct/debit', payload)

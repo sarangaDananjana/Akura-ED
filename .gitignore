@@ -27,6 +27,9 @@ npm-debug.log*
 node_modules/
 venv/
 .venv/
+.venv-codex/
+*.sqlite3
+.local/
 __pycache__/
 target/
 .env

@@ -6,10 +6,10 @@ from .views import (
     ReadOnlyDomainViewSet, ReadOnlyCourseViewSet, ReadOnlySubCourseViewSet, ReadOnlyFlashcardViewSet,
     ReadOnlyMCQQuestionViewSet,
     ShopCourseViewSet, EnrollmentView, MyEnrollmentsView,
-    FlashcardSyncView, QuizStartView, QuizSubmitView, QuizScoresView,
     BannerViewSet, StudentQuestionViewSet, TeacherDashboardStatsView, TeacherQuestionViewSet, TeacherCourseViewSet,
     LearningTreeViewSet, LearningTreeSyncView, UpdateLeaderboardView, TopLeaderboardView
 )
+from .study_views import FlashcardSyncView, QuizStartView, QuizSubmitView, QuizScoresView, DashboardView, LeaderboardView, GardenView
 
 router = DefaultRouter()
 # Register Admin endpoints
@@ -41,6 +41,9 @@ router.register(r'teacher-questions', TeacherQuestionViewSet, basename='teacher-
 router.register(r'teacher-courses', TeacherCourseViewSet, basename='teacher-courses')
 
 urlpatterns = [
+    path('garden/', GardenView.as_view(), name='learning-garden'),
+    path('dashboard/', DashboardView.as_view(), name='learning-dashboard'),
+    path('leaderboard/', LeaderboardView.as_view(), name='learning-leaderboard'),
     path('api/flashcards/sync', FlashcardSyncView.as_view(), name='flashcard-sync'),
     path('api/learning-trees/sync', LearningTreeSyncView.as_view(), name='learning-tree-sync'),
     path('api/quiz/start', QuizStartView.as_view(), name='quiz-start'),

@@ -29,9 +29,9 @@ class SubCourseAdmin(admin.ModelAdmin):
 
 @admin.register(Flashcard)
 class FlashcardAdmin(admin.ModelAdmin):
-    list_display = ('id', 'get_question_preview', 'subcourse', 'order')
-    list_editable = ('order',)
-    list_filter = ('subcourse',)
+    list_display = ('id', 'get_question_preview', 'subcourse', 'order', 'is_streak_exclusive')
+    list_editable = ('order', 'is_streak_exclusive')
+    list_filter = ('subcourse', 'is_streak_exclusive')
     search_fields = ('question_text', 'answer_text')
 
     def get_question_preview(self, obj):
@@ -40,8 +40,9 @@ class FlashcardAdmin(admin.ModelAdmin):
 
 @admin.register(MCQQuestion)
 class MCQQuestionAdmin(admin.ModelAdmin):
-    list_display = ('id', 'get_text_preview', 'subcourse')
-    list_filter = ('subcourse',)
+    list_display = ('id', 'get_text_preview', 'subcourse', 'is_streak_exclusive')
+    list_editable = ('is_streak_exclusive',)
+    list_filter = ('subcourse', 'is_streak_exclusive')
     search_fields = ('text',)
 
     def get_text_preview(self, obj):

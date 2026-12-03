@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from .models import Domain, Course, SubCourse, Flashcard, MCQQuestion, MCQOption, Enrollment, Banner, Question, LearningTree
+from subscriptions.permissions import has_learning_access
 
 class LearningTreeSerializer(serializers.ModelSerializer):
     class Meta:
@@ -25,9 +26,7 @@ class ShopCourseSerializer(serializers.ModelSerializer):
     
     def get_is_purchased(self, obj):
         user = self.context['request'].user
-        if not user.is_authenticated:
-            return False
-        return obj.enrollments.filter(user=user).exists()
+        return has_learning_access(user)
 
 
 class SubCourseSerializer(serializers.ModelSerializer):
@@ -121,4 +120,9 @@ class QuestionSerializer(serializers.ModelSerializer):
     class Meta:
         model = Question
         fields = '__all__'
-        read_only_fields = ('student', 'is_answered', 'created_at')
+        read_only_fields = ('student', 'created_at')
+
+
+class StudentQuestionSerializer(QuestionSerializer):
+    class Meta(QuestionSerializer.Meta):
+        read_only_fields = ('student', 'is_answered', 'answer_text', 'created_at')

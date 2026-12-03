@@ -13,6 +13,8 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 from pathlib import Path
 from datetime import timedelta
 import os
+import sys
+import secrets
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -22,12 +24,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-38^&9nlhqjyw@%rmb^f4zgi1%(zy((xagaxu$1laezr(&*(s82')
+SECRET_KEY = os.environ.get('SECRET_KEY', '')
+if 'test' in sys.argv and not SECRET_KEY:
+    SECRET_KEY = secrets.token_urlsafe(64)
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.environ.get('DEBUG', 'True') == 'True'
+DEBUG = os.environ.get('DEBUG', 'False').lower() == 'true'
 
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = [host.strip() for host in os.environ.get('ALLOWED_HOSTS', 'akuraedu.com,www.akuraedu.com,localhost,127.0.0.1').split(',') if host.strip()]
 
 CSRF_TRUSTED_ORIGINS = [
     'https://www.akuraedu.com',
@@ -38,6 +42,7 @@ CSRF_TRUSTED_ORIGINS = [
 # Application definition
 
 INSTALLED_APPS = [
+    'backend.apps.BackendSecurityConfig',
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
@@ -46,15 +51,19 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'users',
     'learning',
+    'subscriptions',
 ]
 
 AUTH_USER_MODEL = 'users.CustomUser'
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'backend.security.BrowserSecurityHeadersMiddleware',
+    'backend.security.AbuseProtectionMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
+    'django.middleware.locale.LocaleMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
@@ -63,7 +72,26 @@ MIDDLEWARE = [
 ]
 
 # Change to False in production and use CORS_ALLOWED_ORIGINS
-CORS_ALLOW_ALL_ORIGINS = True
+CORS_ALLOW_ALL_ORIGINS = False
+CORS_ALLOWED_ORIGINS = [origin.strip() for origin in os.environ.get('CORS_ALLOWED_ORIGINS', 'https://akuraedu.com,https://www.akuraedu.com').split(',') if origin.strip()]
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = 'same-origin'
+X_FRAME_OPTIONS = 'DENY'
+DATA_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
+DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000
+SECURITY_AUTH_BODY_LIMIT = 64 * 1024
+ABUSE_PROTECTION_ENABLED = os.environ.get('ABUSE_PROTECTION_ENABLED', 'True').lower() == 'true'
+SECURITY_TRUSTED_PROXY_CIDRS = [value.strip() for value in os.environ.get('SECURITY_TRUSTED_PROXY_CIDRS', '127.0.0.1/32,::1/128').split(',') if value.strip()]
+SECURITY_REQUESTS_PER_MINUTE = int(os.environ.get('SECURITY_REQUESTS_PER_MINUTE', '600'))
+SECURITY_AUTH_ATTEMPTS_PER_MINUTE = int(os.environ.get('SECURITY_AUTH_ATTEMPTS_PER_MINUTE', '10'))
+SECURITY_ACCOUNT_ATTEMPTS_PER_HOUR = int(os.environ.get('SECURITY_ACCOUNT_ATTEMPTS_PER_HOUR', '30'))
+REDIS_URL = os.environ.get('REDIS_URL', '')
+if REDIS_URL:
+    CACHES = {'default': {'BACKEND': 'django.core.cache.backends.redis.RedisCache', 'LOCATION': REDIS_URL}}
 
 ROOT_URLCONF = 'backend.urls'
 
@@ -91,7 +119,21 @@ REST_FRAMEWORK = {
     ),
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
-    ]
+    ],
+    'DEFAULT_THROTTLE_CLASSES': [
+        'backend.throttles.TrustedAnonRateThrottle',
+        'backend.throttles.TrustedUserRateThrottle',
+        'backend.throttles.TrustedScopedRateThrottle',
+    ],
+    'NUM_PROXIES': 0,
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '120/minute',
+        'user': '600/minute',
+        'payment_check': '6/minute',
+        'payment_retry': '3/minute',
+        'subscription_otp': '20/hour',
+        'subscription_verify': '60/hour',
+    },
 }
 
 # 6. JWT Configuration (1 Hour Access, 7 Days Refresh)
@@ -123,7 +165,7 @@ else:
             'ENGINE': 'django.db.backends.postgresql',
             'NAME': os.environ.get('DB_NAME', 'akura_db'),
             'USER': os.environ.get('DB_USER', 'akura_user'),
-            'PASSWORD': os.environ.get('DB_PASSWORD', 'akura_password'),
+            'PASSWORD': os.environ.get('DB_PASSWORD', ''),
             # Resolves to the docker container name
             'HOST': os.environ.get('DB_HOST', 'db'),
             'PORT': os.environ.get('DB_PORT', '5432'),
@@ -153,6 +195,7 @@ AUTH_PASSWORD_VALIDATORS = [
 # https://docs.djangoproject.com/en/5.2/topics/i18n/
 
 LANGUAGE_CODE = 'en-us'
+LANGUAGES = [('en', 'English'), ('si', 'Sinhala')]
 
 TIME_ZONE = 'Asia/Colombo'
 
@@ -178,3 +221,21 @@ MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# Credentials stay on the server. Billing is disabled until explicitly configured.
+IDEAMART_ENABLED = os.environ.get('IDEAMART_ENABLED', 'False').lower() == 'true'
+IDEAMART_BASE_URL = os.environ.get('IDEAMART_BASE_URL', 'https://api.ideamart.io')
+IDEAMART_APP_ID = os.environ.get('IDEAMART_APP_ID', 'YOUR_IDEAMART_APPLICATION_ID')
+IDEAMART_PASSWORD = os.environ.get('IDEAMART_PASSWORD', 'YOUR_IDEAMART_APPLICATION_PASSWORD')
+IDEAMART_APP_CODE = os.environ.get('IDEAMART_APP_CODE', 'YOUR_APP_PACKAGE_OR_STORE_URL')
+IDEAMART_WEB_APP_CODE = os.environ.get('IDEAMART_WEB_APP_CODE', 'https://www.akuraedu.com/')
+IDEAMART_CALLBACK_TOKEN = os.environ.get('IDEAMART_CALLBACK_TOKEN', 'YOUR_SECRET_CALLBACK_TOKEN')
+IDEAMART_CALLBACK_IPS = [ip.strip() for ip in os.environ.get('IDEAMART_CALLBACK_IPS', '').split(',') if ip.strip()]
+IDEAMART_SMS_KEYWORD = os.environ.get('IDEAMART_SMS_KEYWORD', '')
+IDEAMART_DAILY_AMOUNT = os.environ.get('IDEAMART_DAILY_AMOUNT', '8.00')
+IDEAMART_ACCOUNT_ID = os.environ.get('IDEAMART_ACCOUNT_ID', '')
+IDEAMART_TIMEOUT_SECONDS = 15
+IDEAMART_OTP_COOLDOWN_SECONDS = 60
+IDEAMART_OTP_TTL_SECONDS = 600
+IDEAMART_LOGIN_OTP_TTL_SECONDS = 300
+IDEAMART_CHARGE_RETRY_SECONDS = 21600

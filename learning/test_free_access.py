@@ -1,0 +1,65 @@
+from datetime import timedelta
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+from django.utils import timezone
+from rest_framework.test import APIClient
+from subscriptions.models import Subscription, Charge
+from .models import Course, SubCourse, MCQQuestion, MCQOption, Flashcard
+
+
+class FreeAccessTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(username='free-student')
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+        course = Course.objects.create(title='Science')
+        self.free = SubCourse.objects.create(course=course, title='Free lesson', is_free=True)
+        self.paid = SubCourse.objects.create(course=course, title='Paid lesson', is_free=False)
+        for unit in (self.free, self.paid):
+            question = MCQQuestion.objects.create(subcourse=unit, text=unit.title)
+            MCQOption.objects.create(question=question, text='Correct', is_correct=True)
+            Flashcard.objects.create(subcourse=unit, question_text=unit.title, answer='Answer')
+
+    def test_free_catalogue_and_content_hide_paid_lessons(self):
+        response = self.client.get('/api/learning/subcourses/')
+        self.assertEqual([item['id'] for item in response.data], [self.free.pk])
+        self.assertEqual(self.client.get(f'/api/learning/subcourses/{self.paid.pk}/').status_code, 404)
+        for endpoint in ('flashcards', 'mcqs'):
+            response = self.client.get(f'/api/learning/{endpoint}/')
+            self.assertEqual([item['subcourse'] for item in response.data], [self.free.pk])
+            response = self.client.get(f'/api/learning/{endpoint}/?subcourse_id={self.paid.pk}')
+            self.assertEqual(response.data, [])
+
+    def test_free_quiz_works_and_paid_quiz_cannot_be_started_or_submitted_offline(self):
+        response = self.client.post('/api/learning/api/quiz/start', {'quizId': f'subcourse_{self.free.pk}'}, format='json')
+        self.assertEqual(response.status_code, 200)
+        question = self.free.mcqs.first()
+        answer = {'questionId': question.pk, 'selectedOptionId': question.options.first().pk}
+        self.assertEqual(self.client.post('/api/learning/api/quiz/submit', {'sessionId': response.data['sessionId'], 'answers': [answer]}, format='json').status_code, 200)
+        self.assertEqual(self.client.post('/api/learning/api/quiz/start', {'quizId': f'subcourse_{self.paid.pk}'}, format='json').status_code, 403)
+        self.assertEqual(self.client.post('/api/learning/api/quiz/submit', {'sessionId': 'offline_paid_attempt_123', 'subcourseId': self.paid.pk, 'answers': [answer]}, format='json').status_code, 403)
+
+    def test_free_reviews_are_saved_but_paid_review_injection_is_denied(self):
+        def review(unit, batch):
+            return self.client.post('/api/learning/api/flashcards/sync', {
+                'reviews': [{'flashcardId': unit.flashcards.first().pk, 'status': 'hard'}], 'batchId': batch}, format='json')
+        self.assertEqual(review(self.free, 'free_batch_1234').status_code, 200)
+        self.assertEqual(review(self.paid, 'paid_batch_1234').status_code, 403)
+
+    def test_payment_unlocks_both_and_expiry_hides_paid_again(self):
+        sub = Subscription.objects.create(user=self.user, phone_number='94771234567', provider_registered=True,
+            paid_through=timezone.now() + timedelta(hours=12), renewal_enabled=True)
+        self.assertEqual(len(self.client.get('/api/learning/subcourses/').data), 2)
+        sub.paid_through = timezone.now() - timedelta(seconds=1)
+        sub.save()
+        self.user.refresh_from_db()
+        self.assertEqual([row['id'] for row in self.client.get('/api/learning/subcourses/').data], [self.free.pk])
+
+    def test_registered_insufficient_balance_is_reported_without_granting_access(self):
+        sub = Subscription.objects.create(user=self.user, phone_number='94771234567', provider_registered=True, renewal_enabled=True)
+        Charge.objects.create(subscription=sub, amount='6.00', period_start=timezone.now(), status='failed', provider_status_code='E1378')
+        self.user.refresh_from_db()
+        response = self.client.get('/api/subscriptions/me/')
+        self.assertTrue(response.data['provider_registered'])
+        self.assertFalse(response.data['has_access'])
+        self.assertEqual(response.data['payment_issue'], 'insufficient_balance')

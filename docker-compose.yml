@@ -1,6 +1,15 @@
 version: '3.8'
 
 services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
   db:
     image: postgres:15-alpine
     restart: always
@@ -29,7 +38,9 @@ services:
     # Binding to 127.0.0.1 means the host's Nginx can access it safely without exposing it directly to the public internet.
     ports:
       - "127.0.0.1:8000:8000"
-    command: sh -c "python manage.py collectstatic --noinput && python manage.py makemigrations && python manage.py migrate && gunicorn backend.wsgi:application --bind 0.0.0.0:8000"
+    command: sh -c "python manage.py collectstatic --noinput && python manage.py migrate && gunicorn backend.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 45 --max-requests 1000 --max-requests-jitter 100"
+    environment:
+      REDIS_URL: redis://redis:6379/1
     volumes:
       - media_data:/app/media
       - static_data:/app/staticfiles
@@ -38,6 +49,31 @@ services:
     depends_on:
       - db
       - mongo
+      - redis
+
+  billing:
+    build: .
+    command: python manage.py run_ideamart_billing --interval 300
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/1
+    depends_on:
+      - db
+      - web
+    restart: unless-stopped
+
+  callbacks:
+    build: .
+    command: python manage.py process_ideamart_events --watch
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/1
+    depends_on:
+      - db
+      - web
+    restart: unless-stopped
 
 volumes:
   postgres_data:

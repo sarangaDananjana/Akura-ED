@@ -1,10 +1,10 @@
-import random
+import secrets
 import requests
 import os
 
 def generate_otp_code():
     """Generates a 6-digit random OTP"""
-    return str(random.randint(100000, 999999))
+    return str(100000 + secrets.randbelow(900000))
 
 def send_otp_sms(phone, otp_code):
     """Sends OTP using the provided text.lk API"""

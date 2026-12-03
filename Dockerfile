@@ -16,8 +16,7 @@ RUN apt-get update && apt-get install -y gcc libpq-dev && rm -rf /var/lib/apt/li
 # Install Python dependencies
 COPY requirements.txt /app/
 RUN pip install --upgrade pip && \
-    pip install -r requirements.txt && \
-    pip install pymongo==4.6.1
+    pip install -r requirements.txt
 
 # Copy the Django project
 COPY . /app/
@@ -27,4 +26,4 @@ EXPOSE 8000
 
 # Default command to run the server
 # Default command: Make migrations, apply them, and start the server
-CMD sh -c "python manage.py makemigrations && python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
+CMD sh -c "python manage.py migrate && gunicorn backend.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 30 --max-requests 1000 --max-requests-jitter 100"

@@ -1,0 +1,317 @@
+from datetime import timedelta
+from unittest.mock import Mock, patch
+import requests
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+from .models import Subscription, OtpChallenge, Charge, ProviderNotification
+from .services import charge_if_due
+
+
+@override_settings(IDEAMART_ENABLED=True, IDEAMART_DAILY_AMOUNT='8.00', IDEAMART_ACCOUNT_ID='',
+                   IDEAMART_APP_ID='APP_TEST', IDEAMART_PASSWORD='test-password',
+                   IDEAMART_APP_CODE='com.example.test', IDEAMART_CALLBACK_TOKEN='test-callback-secret', IDEAMART_CALLBACK_IPS=[])
+class SubscriptionFlowTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+        self.calls = []
+        self.user = get_user_model().objects.create_user(username='existing-student', password='test-password')
+        self.patcher = patch('subscriptions.client.requests.post', side_effect=self.provider)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def provider(self, url, json, **kwargs):
+        self.calls.append((url, json))
+        if url.endswith('/otp/request'):
+            data = {'statusCode': 'S1000', 'referenceNo': 'provider-reference'}
+        elif url.endswith('/otp/verify'):
+            data = {'statusCode': 'S1000', 'subscriptionStatus': 'REGISTERED', 'subscriberId': 'tel:masked-test-subscriber'}
+        elif url.endswith('/direct/debit'):
+            data = {'statusCode': 'S1000', 'externalTrxId': json['externalTrxId'], 'internalTrxId': 'provider-charge-id'}
+        elif url.endswith('/subscription/send'):
+            data = {'statusCode': 'S1000', 'subscriptionStatus': 'UNREGISTERED'}
+        elif url.endswith('/getStatus'):
+            data = {'statusCode': 'S1000', 'subscriptionStatus': 'REGISTERED'}
+        else:
+            data = {'statusCode': 'S1000', 'messageId': 'sms-test'}
+        response = Mock()
+        response.json.return_value = data
+        return response
+
+    def otp_request(self, **extra):
+        return self.client.post('/api/subscriptions/otp/request/', {'phone_number': '0771234567', 'consent': True,
+            'plan_version': 'daily-lkr-8.00-v1', 'device': 'Test phone', 'os': 'Android', **extra}, format='json')
+
+    def verify(self, challenge):
+        return self.client.post('/api/subscriptions/otp/verify/', {'challenge_id': str(challenge), 'otp': '123456'}, format='json')
+
+    def registered(self, paid=True, **extra):
+        return Subscription.objects.create(user=self.user, phone_number='94771234567', subscriber_id='tel:masked-test-subscriber',
+            provider_registered=True, renewal_enabled=True, consent_version='daily-lkr-8.00-v1', consented_at=timezone.now(),
+            status='active' if paid else 'pending', paid_through=timezone.now() + timedelta(hours=20) if paid else None,
+            next_billing_at=timezone.now() + timedelta(hours=20) if paid else timezone.now(), **extra)
+
+    def debit_calls(self):
+        return [data for url, data in self.calls if url.endswith('/direct/debit')]
+
+    def test_code_request_does_not_charge_or_create_student(self):
+        response = self.otp_request()
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.debit_calls())
+        self.assertIsNone(Subscription.objects.get(phone_number='94771234567').user_id)
+        self.assertEqual(get_user_model().objects.count(), 1)
+
+    def test_verified_registration_charges_eight_and_issues_valid_session(self):
+        challenge = self.otp_request().data['challenge_id']
+        response = self.verify(challenge)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['subscription']['has_access'])
+        self.assertEqual(self.debit_calls()[0]['amount'], '8.00')
+        self.assertEqual(self.debit_calls()[0]['currency'], 'LKR')
+        self.assertEqual(self.debit_calls()[0]['paymentInstrument'], 'MobileAccount')
+        self.assertEqual(self.debit_calls()[0]['subscriberId'], 'tel:masked-test-subscriber')
+        self.assertEqual(len(self.debit_calls()[0]['externalTrxId']), 32)
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + response.data['access'])
+        self.assertEqual(self.client.get('/api/users/auth/me/').status_code, 200)
+
+    def test_client_cannot_lower_the_charge(self):
+        challenge = self.otp_request(amount='0.01').data['challenge_id']
+        self.verify(challenge)
+        self.assertEqual(Charge.objects.get().amount, 8)
+
+    def test_consent_is_required_before_provider_request(self):
+        self.assertEqual(self.otp_request(consent=False).status_code, 400)
+        self.assertEqual(self.calls, [])
+
+    def test_stale_price_version_requires_new_consent(self):
+        self.assertEqual(self.otp_request(plan_version='daily-lkr-6.00-v1').status_code, 409)
+        self.assertEqual(self.calls, [])
+
+    def test_public_plan_and_terms_use_the_same_daily_price(self):
+        self.assertEqual(self.client.get('/api/subscriptions/plan/').data['amount'], '8.00')
+        self.assertContains(self.client.get('/subscription-terms/'), 'Rs. 8 per day')
+
+    def test_otp_from_before_price_change_cannot_register_or_charge(self):
+        with override_settings(IDEAMART_DAILY_AMOUNT='6.00'):
+            challenge = self.otp_request(plan_version='daily-lkr-6.00-v1').data['challenge_id']
+        self.assertEqual(self.verify(challenge).status_code, 409)
+        self.assertFalse(any(url.endswith('/otp/verify') for url, _ in self.calls))
+        self.assertFalse(self.debit_calls())
+
+    def test_existing_lower_price_requires_new_consent_and_preserves_paid_time(self):
+        sub = self.registered()
+        sub.daily_amount = '6.00'
+        sub.consent_version = 'daily-lkr-6.00-v1'
+        sub.save()
+        self.client.force_authenticate(self.user)
+        snapshot = self.client.get('/api/subscriptions/me/').data
+        self.assertTrue(snapshot['has_access'])
+        self.assertFalse(snapshot['renewal_enabled'])
+        self.assertEqual(self.client.post('/api/subscriptions/retry-payment/').status_code, 409)
+        with patch('subscriptions.services.secrets.randbelow', return_value=123456):
+            request = self.otp_request()
+        self.assertEqual(request.data['purpose'], 'subscribe')
+        self.assertEqual(request.data['amount'], '8.00')
+        self.assertEqual(self.verify(request.data['challenge_id']).status_code, 200)
+        paid_through = sub.paid_through
+        sub.refresh_from_db()
+        self.assertEqual(sub.paid_through, paid_through)
+        self.assertEqual(sub.daily_amount, 8)
+        self.assertFalse(self.debit_calls())
+
+    def test_three_wrong_codes_are_counted_and_fourth_is_blocked(self):
+        challenge_id = self.otp_request().data['challenge_id']
+        with patch('subscriptions.client.IdeamartClient.verify_otp', side_effect=__import__('subscriptions.client', fromlist=['ProviderError']).ProviderError('E1850')) as verify:
+            for _ in range(3):
+                self.assertEqual(self.verify(challenge_id).status_code, 400)
+            self.assertEqual(self.verify(challenge_id).status_code, 429)
+            self.assertEqual(verify.call_count, 3)
+        self.assertEqual(OtpChallenge.objects.get().attempts, 3)
+        self.assertFalse(self.debit_calls())
+
+    def test_expired_code_is_not_sent_to_provider(self):
+        challenge = self.otp_request().data['challenge_id']
+        OtpChallenge.objects.filter(pk=challenge).update(expires_at=timezone.now() - timedelta(seconds=1))
+        response = self.verify(challenge)
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(any(url.endswith('/otp/verify') for url, _ in self.calls))
+
+    def test_used_code_cannot_trigger_another_payment(self):
+        challenge = self.otp_request().data['challenge_id']
+        self.verify(challenge)
+        self.assertEqual(self.verify(challenge).status_code, 400)
+        self.assertEqual(len(self.debit_calls()), 1)
+
+    def test_returning_subscriber_uses_hashed_sms_code_and_no_duplicate_charge(self):
+        sub = self.registered()
+        with patch('subscriptions.services.secrets.randbelow', return_value=123456):
+            response = self.otp_request()
+        challenge = OtpChallenge.objects.get(pk=response.data['challenge_id'])
+        self.assertEqual(challenge.mode, 'login')
+        self.assertNotEqual(challenge.otp_digest, '123456')
+        result = self.verify(challenge.pk)
+        self.assertEqual(result.status_code, 200)
+        self.assertFalse(self.debit_calls())
+        self.assertTrue(any(url.endswith('/sms/send') for url, _ in self.calls))
+        self.assertFalse(any(url.endswith('/otp/request') for url, _ in self.calls))
+
+    def test_unknown_already_registered_number_does_not_authenticate(self):
+        from .client import ProviderError
+        with patch('subscriptions.client.IdeamartClient.request_otp', side_effect=ProviderError('E1351')):
+            result = self.otp_request()
+        self.assertEqual(result.status_code, 409)
+        self.assertIsNone(Subscription.objects.get().user_id)
+        self.assertFalse(self.debit_calls())
+
+    def test_timed_out_debit_is_held_and_never_retried_blindly(self):
+        original = self.provider
+        def timed_out(url, json, **kwargs):
+            if url.endswith('/direct/debit'):
+                self.calls.append((url, json)); raise requests.Timeout()
+            return original(url, json, **kwargs)
+        with patch('subscriptions.client.requests.post', side_effect=timed_out):
+            response = self.verify(self.otp_request().data['challenge_id'])
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.data['subscription']['has_access'])
+            sub = Subscription.objects.get()
+            charge_if_due(sub.pk, explicit_retry=True)
+        self.assertEqual(Charge.objects.get().status, 'unknown')
+        self.assertEqual(len(self.debit_calls()), 1)
+
+    def test_success_with_wrong_transaction_reference_does_not_unlock(self):
+        sub = self.registered(paid=False)
+        with patch('subscriptions.client.IdeamartClient.debit', return_value={'statusCode': 'S1000', 'externalTrxId': 'wrong', 'internalTrxId': 'test'}):
+            charge_if_due(sub.pk)
+        sub.refresh_from_db()
+        self.assertFalse(sub.has_access)
+        self.assertEqual(Charge.objects.get().status, 'unknown')
+
+    def test_definitive_decline_does_not_unlock(self):
+        sub = self.registered(paid=False)
+        with patch('subscriptions.client.IdeamartClient.debit', return_value={'statusCode': 'E1341', 'statusDetail': 'Rejected'}):
+            charge_if_due(sub.pk)
+        sub.refresh_from_db()
+        self.assertFalse(sub.has_access)
+        self.assertEqual(Charge.objects.get().status, 'failed')
+
+    def test_already_completed_response_holds_debit_even_if_next_billing_date_changes(self):
+        sub = self.registered(paid=False)
+        with patch('subscriptions.client.IdeamartClient.debit', return_value={'statusCode': 'E1379'}) as debit:
+            charge = charge_if_due(sub.pk)
+            self.assertEqual(charge.status, 'unknown')
+            Subscription.objects.filter(pk=sub.pk).update(next_billing_at=timezone.now())
+            self.assertEqual(charge_if_due(sub.pk, explicit_retry=True).pk, charge.pk)
+            debit.assert_called_once()
+
+    def test_sms_send_failure_for_the_destination_creates_no_challenge(self):
+        sub = self.registered()
+        with patch('subscriptions.client.IdeamartClient.post', return_value={
+            'statusCode': 'S1000',
+            'destinationResponses': [{'address': sub.subscriber_id, 'statusCode': 'E1332'}],
+        }):
+            self.assertEqual(self.otp_request().status_code, 503)
+        self.assertFalse(OtpChallenge.objects.exists())
+
+    def test_only_one_payment_for_a_due_period(self):
+        sub = self.registered(paid=False)
+        charge_if_due(sub.pk)
+        charge_if_due(sub.pk)
+        self.assertEqual(Charge.objects.count(), 1)
+        self.assertEqual(len(self.debit_calls()), 1)
+
+    def test_cancel_preserves_paid_time_and_stops_renewal(self):
+        sub = self.registered()
+        previous = sub.paid_through
+        self.client.force_authenticate(self.user)
+        response = self.client.post('/api/subscriptions/cancel/')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['has_access'])
+        sub.refresh_from_db()
+        self.assertFalse(sub.renewal_enabled)
+        self.assertFalse(sub.provider_registered)
+        self.assertEqual(sub.paid_through, previous)
+        self.assertIsNone(sub.next_billing_at)
+
+    def test_web_account_deletion_also_stops_daily_renewal(self):
+        sub = self.registered()
+        response = self.client.post('/delete-account/', {'username': self.user.username, 'password': 'test-password'})
+        self.assertEqual(response.status_code, 200)
+        sub.refresh_from_db()
+        self.assertIsNone(sub.user_id)
+        self.assertFalse(sub.renewal_enabled)
+        self.assertFalse(sub.provider_registered)
+        self.assertIsNone(sub.next_billing_at)
+
+    def test_failed_provider_cancellation_still_stops_app_charges(self):
+        from .client import ProviderError
+        sub = self.registered(paid=False)
+        self.client.force_authenticate(self.user)
+        with patch('subscriptions.client.IdeamartClient.unsubscribe', side_effect=ProviderError('timeout', uncertain=True)):
+            self.client.post('/api/subscriptions/cancel/')
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, 'cancel_pending')
+        self.assertFalse(sub.renewal_enabled)
+        charge_if_due(sub.pk)
+        self.assertFalse(self.debit_calls())
+
+    def test_resume_keeps_existing_paid_period_without_extra_charge(self):
+        sub = self.registered()
+        sub.renewal_enabled = False; sub.provider_registered = False; sub.next_billing_at = None; sub.status = 'cancelled'; sub.save()
+        response = self.verify(self.otp_request().data['challenge_id'])
+        self.assertEqual(response.status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.next_billing_at, sub.paid_through)
+        self.assertFalse(self.debit_calls())
+
+    def callback(self, **extra):
+        return self.client.post('/api/subscriptions/provider/notifications/test-callback-secret/', {
+            'applicationId': 'APP_TEST', 'subscriberId': 'tel:masked-test-subscriber', 'status': 'UNREGISTERED',
+            'timeStamp': '', **extra}, format='json')
+
+    def test_forged_callback_is_rejected(self):
+        self.registered()
+        self.assertEqual(self.client.post('/api/subscriptions/provider/notifications/wrong/', {}, format='json').status_code, 403)
+        self.assertEqual(self.callback(applicationId='WRONG').status_code, 403)
+        self.assertEqual(ProviderNotification.objects.count(), 0)
+
+    def test_charge_notification_alone_does_not_prove_payment(self):
+        sub = self.registered(paid=False)
+        self.assertEqual(self.callback(status='CHARGE').status_code, 200)
+        sub.refresh_from_db()
+        self.assertFalse(sub.has_access)
+
+    def test_external_optout_is_idempotent_and_preserves_paid_access(self):
+        sub = self.registered()
+        self.callback(); self.callback()
+        sub.refresh_from_db()
+        self.assertFalse(sub.renewal_enabled)
+        self.assertTrue(sub.has_access)
+        self.assertEqual(ProviderNotification.objects.count(), 1)
+
+    def test_registered_callback_never_reenables_cancelled_renewal(self):
+        sub = self.registered(paid=False)
+        sub.renewal_enabled = False; sub.status = 'cancelled'; sub.save()
+        self.callback(status='REGISTERED')
+        sub.refresh_from_db()
+        self.assertFalse(sub.renewal_enabled)
+        self.assertFalse(sub.has_access)
+
+    def test_profile_cannot_grant_paid_access_or_staff_privileges(self):
+        self.client.force_authenticate(self.user)
+        self.client.patch('/api/users/auth/me/', {'role': 'admin', 'is_staff': True, 'is_premium': True, 'is_active': False}, format='json')
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.role, 'student')
+        self.assertFalse(self.user.is_staff)
+        self.assertFalse(self.user.is_premium)
+        self.assertTrue(self.user.is_active)
+        response = self.client.get('/api/learning/mcqs/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [])
+
+    @override_settings(IDEAMART_ENABLED=False)
+    def test_placeholder_setup_fails_closed_without_provider_calls(self):
+        self.assertEqual(self.otp_request().status_code, 503)
+        self.assertFalse(self.calls)

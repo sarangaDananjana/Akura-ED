@@ -91,6 +91,10 @@
                             class="w-full border border-slate-200 rounded-xl px-4 py-3 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-indigo-500 transition-all outline-none resize-none"></textarea>
                     </div>
                 </div>
+                <label class="flex items-center gap-3 mt-6 text-sm font-semibold text-slate-700">
+                    <input type="checkbox" id="fcStreakExclusive" class="w-5 h-5 rounded">
+                    Exclusive reward for students with a 3-day study streak
+                </label>
                 <div class="flex justify-end gap-3 mt-8">
                     <button type="button" onclick="closeModal('flashcardModal')"
                         class="px-5 py-2.5 rounded-xl font-semibold text-slate-600 hover:bg-slate-100 transition-all">Cancel</button>
@@ -124,6 +128,7 @@ function openModal(modalId, isEdit = false) {
                 document.getElementById('flashcardModalTitle').innerText = isEdit ? 'Edit Flashcard' : 'Create Flashcard';
                 document.getElementById('flashcardSubmitBtn').innerText = isEdit ? 'Update Flashcard' : 'Save Flashcard';
                 if (!isEdit) {
+                    document.getElementById('fcStreakExclusive').checked = false;
                     ['fcQuestionImagePreview', 'fcQuestionVoicePreview', 'fcAnswerImagePreview', 'fcAnswerVoicePreview'].forEach(id => {
                         const el = document.getElementById(id);
                         if(el) el.classList.add('hidden');
@@ -191,6 +196,7 @@ async function submitFlashcard(e) {
             const formData = new FormData();
             formData.append('subcourse', document.getElementById('fcCourseId').value);
             formData.append('question_text', document.getElementById('fcQuestion').value);
+            formData.append('is_streak_exclusive', document.getElementById('fcStreakExclusive').checked);
             formData.append('answer', document.getElementById('fcShortAnswer').value);
             formData.append('answer_text', document.getElementById('fcAnswer').value);
             
@@ -219,6 +225,7 @@ function editFlashcard(id) {
             currentEditId = id;
             document.getElementById('fcCourseId').value = f.subcourse;
             document.getElementById('fcQuestion').value = f.question_text;
+            document.getElementById('fcStreakExclusive').checked = !!f.is_streak_exclusive;
             document.getElementById('fcShortAnswer').value = f.answer || '';
             document.getElementById('fcQuestionImage').value = '';
             document.getElementById('fcQuestionVoice').value = '';

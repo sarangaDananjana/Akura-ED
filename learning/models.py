@@ -1,4 +1,6 @@
 from django.db import models
+from django.utils import timezone
+import uuid
 from django.conf import settings
 from users.models import CustomUser
 
@@ -50,6 +52,7 @@ class SubCourse(models.Model):
 
 
 class Flashcard(models.Model):
+    is_streak_exclusive = models.BooleanField(default=False, help_text='Unlocks with a 3-day study streak.')
     subcourse = models.ForeignKey(
         SubCourse, related_name='flashcards', on_delete=models.CASCADE)
 
@@ -78,6 +81,7 @@ class Flashcard(models.Model):
 
 
 class MCQQuestion(models.Model):
+    is_streak_exclusive = models.BooleanField(default=False, help_text='Unlocks with a 3-day study streak.')
     """Used for evaluating flashcard knowledge after 5 cards."""
     subcourse = models.ForeignKey(
         SubCourse, related_name='mcqs', on_delete=models.CASCADE)
@@ -152,3 +156,64 @@ class LearningTree(models.Model):
 
     def __str__(self):
         return f"{self.tree_name} - {self.tree_month}"
+
+
+def study_session_id():
+    return 'session_' + uuid.uuid4().hex
+
+
+class StudySession(models.Model):
+    session_id = models.CharField(max_length=96, unique=True, default=study_session_id)
+    user = models.ForeignKey(CustomUser, related_name='study_sessions', on_delete=models.CASCADE)
+    subcourse = models.ForeignKey(SubCourse, related_name='study_sessions', on_delete=models.CASCADE)
+    question_ids = models.JSONField(default=list)
+    answers = models.JSONField(default=list)
+    total_score = models.PositiveIntegerField(default=0)
+    xp = models.PositiveIntegerField(default=0)
+    is_official = models.BooleanField(default=False)
+    is_offline = models.BooleanField(default=False)
+    started_at = models.DateTimeField(default=timezone.now)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    is_complete_lesson = models.BooleanField(default=False)
+
+
+class DailyLearningCredit(models.Model):
+    user = models.ForeignKey(CustomUser, related_name='learning_credits', on_delete=models.CASCADE)
+    activity_type = models.CharField(max_length=16, choices=[('mcq', 'MCQ'), ('flashcard', 'Flashcard')])
+    activity_id = models.PositiveBigIntegerField()
+    date = models.DateField()
+    xp = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'activity_type', 'activity_id', 'date'],
+                                               name='one_learning_credit_per_item_per_day')]
+
+
+class FlashcardReview(models.Model):
+    user = models.ForeignKey(CustomUser, related_name='flashcard_reviews', on_delete=models.CASCADE)
+    flashcard = models.ForeignKey(Flashcard, related_name='reviews', on_delete=models.CASCADE)
+    status = models.CharField(max_length=12, choices=[('hard', 'Hard'), ('normal', 'Normal'), ('easy', 'Easy')])
+    last_reviewed_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'flashcard'], name='unique_user_flashcard_review')]
+
+
+class FlashcardReviewBatch(models.Model):
+    energy_earned = models.PositiveIntegerField(default=0)
+    batch_id = models.CharField(max_length=96, unique=True)
+    user = models.ForeignKey(CustomUser, related_name='flashcard_batches', on_delete=models.CASCADE)
+    completed_subcourse = models.ForeignKey(SubCourse, null=True, blank=True, on_delete=models.SET_NULL)
+    reviewed_count = models.PositiveIntegerField(default=0)
+    xp = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class LearningGarden(models.Model):
+    user = models.ForeignKey(CustomUser, related_name='learning_gardens', on_delete=models.CASCADE)
+    month = models.CharField(max_length=7)
+    growth_level = models.PositiveSmallIntegerField(default=0)
+    legacy_reviews = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'month'], name='unique_user_monthly_garden')]

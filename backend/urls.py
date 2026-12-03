@@ -20,10 +20,12 @@ from django.conf import settings
 from django.conf.urls.static import static
 from django.views.generic import TemplateView
 from users.views import DeleteAccountWebView
+from subscriptions.views import SubscriptionTermsView
 
 urlpatterns = [
     path('', TemplateView.as_view(template_name='index.html'), name='index'),
     path('privacy-policy/', TemplateView.as_view(template_name='privacy_policy.html'), name='privacy_policy'),
+    path('subscription-terms/', SubscriptionTermsView.as_view(), name='subscription_terms'),
     path('delete-account/', DeleteAccountWebView.as_view(), name='delete_account'),
     # Default django admin (You can remove this if you strictly don't want it accessible at all)
     path('django-admin/', admin.site.urls),
@@ -31,6 +33,8 @@ urlpatterns = [
     # API endpoints for our custom apps
     path('api/users/', include('users.urls')),
     path('api/learning/', include('learning.urls')),
+    path('api/subscriptions/', include('subscriptions.urls')),
+    path('webhooks/ideamart/', include('subscriptions.webhook_urls')),
 
 
 

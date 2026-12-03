@@ -12,6 +12,8 @@ import csv
 import io
 from .models import Domain, Course, SubCourse, Flashcard, MCQQuestion, MCQOption, Enrollment, Banner, LearningTree
 from django.db.models import Q
+from django.db import transaction
+from subscriptions.permissions import HasLearningAccess, has_learning_access
 from .serializers import (
     DomainSerializer, CourseSerializer, SubCourseSerializer, FlashcardSerializer,
     MCQQuestionSerializer, MCQOptionSerializer, ShopCourseSerializer, BannerSerializer,
@@ -25,311 +27,6 @@ mongo_client = MongoClient(MONGO_URI) if MONGO_URI else None
 # Select the specific MongoDB database to use
 mongo_db = mongo_client['edtech_progress_db'] if mongo_client else None
 
-
-class FlashcardSyncView(APIView):
-    """
-    API endpoint to batch sync flashcard reviews (e.g., after 20 swipes).
-    Executes a bulk write to 'FlashcardProgress' collection.
-    """
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request, *args, **kwargs):
-        if mongo_db is None:
-            return Response({"error": "MongoDB not configured."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-        user_id = str(request.user.id)
-        # Fetch the progress for this user
-        progress_cursor = mongo_db['FlashcardProgress'].find({'userId': user_id})
-        
-        # Format it into a clean list
-        progress_list = []
-        for doc in progress_cursor:
-            progress_list.append({
-                'flashcardId': doc.get('flashcardId'),
-                'status': doc.get('status')
-            })
-            
-        return Response(progress_list, status=status.HTTP_200_OK)
-
-    def post(self, request, *args, **kwargs):
-        if mongo_db is None:
-            return Response({"error": "MongoDB not configured."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-        user_id = str(request.user.id)
-        reviews = request.data.get('reviews', [])
-
-        if not reviews:
-            return Response({"error": "No reviews provided."}, status=status.HTTP_400_BAD_REQUEST)
-
-        # Get existing flashcard progress for this user
-        flashcard_ids = [str(r.get('flashcardId')) for r in reviews if r.get('flashcardId')]
-        existing_cursor = mongo_db['FlashcardProgress'].find({
-            'userId': user_id,
-            'flashcardId': {'$in': flashcard_ids}
-        })
-        existing_map = {doc['flashcardId']: doc.get('lastReviewedAt') for doc in existing_cursor}
-
-        operations = []
-        for review in reviews:
-            flashcard_id = str(review.get('flashcardId'))
-            if not flashcard_id:
-                continue
-
-            timestamp_str = review.get('timestamp')
-            if timestamp_str:
-                try:
-                    dt = datetime.fromisoformat(timestamp_str.replace('Z', '+00:00'))
-                except ValueError:
-                    dt = timezone.now()
-            else:
-                dt = timezone.now()
-                
-            existing_dt = existing_map.get(flashcard_id)
-            
-            is_newer = True
-            if existing_dt:
-                # If existing_dt is offset-naive, make it timezone aware
-                if existing_dt.tzinfo is None:
-                    existing_dt = timezone.make_aware(existing_dt, dt_timezone.utc)
-                if dt < existing_dt:
-                    is_newer = False
-            
-            if is_newer:
-                existing_map[flashcard_id] = dt
-                update_doc = {
-                    '$set': {
-                        'status': review.get('status'),
-                        'lastReviewedAt': dt
-                    },
-                    '$inc': {
-                        'reviewCount': 1
-                    }
-                }
-                operations.append(
-                    UpdateOne(
-                        {'userId': user_id, 'flashcardId': flashcard_id},
-                        update_doc,
-                        upsert=True
-                    )
-                )
-
-        if operations:
-            try:
-                mongo_db['FlashcardProgress'].bulk_write(operations, ordered=False)
-            except Exception as e:
-                return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-        return Response({"message": "Flashcard progress synced"}, status=status.HTTP_200_OK)
-
-
-class QuizStartView(APIView):
-    """
-    Starts a quiz attempt.
-    """
-    permission_classes = [permissions.IsAuthenticated]
-
-    def post(self, request, *args, **kwargs):
-        if mongo_db is None:
-            return Response({"error": "MongoDB not configured."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-        user_id = str(request.user.id)
-        quiz_id = str(request.data.get('quizId'))
-
-        if not quiz_id:
-            return Response({"error": "quizId is required."}, status=status.HTTP_400_BAD_REQUEST)
-
-        # Check for all existing sessions (including in_progress ones from abandoned attempts)
-        existing_sessions = mongo_db['QuizSessions'].find(
-            {'userId': user_id, 'quizId': quiz_id}
-        )
-        existing_count = len(list(existing_sessions))
-
-        session_id = f"session_{uuid.uuid4().hex}"
-        now = timezone.now()
-        expires_at = now + timedelta(minutes=15)
-
-        if existing_count == 0:
-            # First attempt (Official)
-            doc = {
-                '_id': session_id,
-                'userId': user_id,
-                'quizId': quiz_id,
-                'attemptNumber': 1,
-                'status': 'in_progress',
-                'startTime': now,
-                'expiresAt': expires_at,
-                'totalScore': 0,
-                'answers': []
-            }
-            mongo_db['QuizSessions'].insert_one(doc)
-            return Response({
-                "sessionId": session_id,
-                "isOfficial": True,
-                "expiresAt": expires_at
-            }, status=status.HTTP_200_OK)
-        else:
-            # Practice mode
-            attempt_number = existing_count + 1
-            doc = {
-                '_id': session_id,
-                'userId': user_id,
-                'quizId': quiz_id,
-                'attemptNumber': attempt_number,
-                'status': 'in_progress',
-                'startTime': now,
-                'expiresAt': expires_at,
-                'totalScore': 0,
-                'answers': []
-            }
-            mongo_db['QuizSessions'].insert_one(doc)
-            return Response({
-                "sessionId": session_id,
-                "isOfficial": False,
-                "expiresAt": expires_at
-            }, status=status.HTTP_200_OK)
-
-
-class QuizSubmitView(APIView):
-    """
-    Submits a quiz attempt.
-    """
-    permission_classes = [permissions.IsAuthenticated]
-
-    def post(self, request, *args, **kwargs):
-        if mongo_db is None:
-            return Response({"error": "MongoDB not configured."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-        user_id = str(request.user.id)
-        session_id = request.data.get('sessionId')
-        answers = request.data.get('answers', [])
-        subcourse_id = request.data.get('subcourseId')
-
-        if not session_id:
-            return Response({"error": "sessionId is required."}, status=status.HTTP_400_BAD_REQUEST)
-
-        if session_id.startswith('offline_'):
-            if not subcourse_id:
-                return Response({"error": "subcourseId is required for offline sync."}, status=status.HTTP_400_BAD_REQUEST)
-            
-            quiz_id = f"subcourse_{subcourse_id}"
-            
-            # Check if this offline session was already synced
-            existing_session = mongo_db['QuizSessions'].find_one({'_id': session_id, 'userId': user_id})
-            if existing_session:
-                return Response({
-                    "message": "Quiz already submitted",
-                    "totalScore": existing_session.get('totalScore', 0),
-                    "isOfficial": False
-                }, status=status.HTTP_200_OK)
-                
-            # Treat as practice session
-            existing_all = mongo_db['QuizSessions'].find(
-                {'userId': user_id, 'quizId': quiz_id}
-            )
-            attempt_number = len(list(existing_all)) + 1
-            
-            total_score = sum(1 for ans in answers if ans.get('isCorrect'))
-            now = dt_timezone.now() if hasattr(dt_timezone, 'now') else timezone.now()
-            
-            doc = {
-                '_id': session_id,
-                'userId': user_id,
-                'quizId': quiz_id,
-                'attemptNumber': attempt_number,
-                'status': 'completed',
-                'startTime': now,
-                'expiresAt': now,
-                'totalScore': total_score,
-                'answers': answers
-            }
-            mongo_db['QuizSessions'].insert_one(doc)
-            
-            return Response({
-                "message": "Offline quiz synced successfully",
-                "totalScore": total_score,
-                "isOfficial": False
-            }, status=status.HTTP_200_OK)
-
-        session = mongo_db['QuizSessions'].find_one({'_id': session_id, 'userId': user_id})
-        if not session:
-            return Response({"error": "Session not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        if session['status'] != 'in_progress':
-            return Response({"error": "Session is already completed or abandoned."}, status=status.HTTP_400_BAD_REQUEST)
-
-        now = timezone.now()
-        is_official = session['attemptNumber'] == 1
-
-        # The timer is now strictly managed by the client to support offline completion.
-        # We accept the submission regardless of expiresAt because if the attemptNumber is 1,
-        # it is locked, meaning they cannot retry for a new official attempt anyway.
-        
-        # Calculate score locally for security (in real scenario, cross check with DB)
-        # Assuming the app passes `isCorrect` for simplicity of this architectural update:
-        total_score = sum(1 for ans in answers if ans.get('isCorrect'))
-        
-        # Here you could update the leaderboard profile if it's the first attempt
-        if is_official:
-            pass # TODO: Leaderboard update logic goes here
-
-        mongo_db['QuizSessions'].update_one(
-            {'_id': session_id},
-            {
-                '$set': {
-                    'status': 'completed',
-                    'totalScore': total_score,
-                    'answers': answers
-                }
-            }
-        )
-
-        return Response({
-            "message": "Quiz submitted successfully",
-            "totalScore": total_score,
-            "isOfficial": is_official
-        }, status=status.HTTP_200_OK)
-
-
-class QuizScoresView(APIView):
-    """
-    Endpoint to fetch user's highest scores for all quizzes (subcourses).
-    """
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request, *args, **kwargs):
-        if mongo_db is None:
-            return Response({"error": "MongoDB not configured."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-        user_id = str(request.user.id)
-        
-        pipeline = [
-            {'$match': {'userId': user_id, 'status': 'completed'}},
-            {'$group': {
-                '_id': '$quizId',
-                'highestScore': {'$max': '$totalScore'},
-                'officialScore': {
-                    '$max': {
-                        '$cond': [{'$eq': ['$attemptNumber', 1]}, '$totalScore', 0]
-                    }
-                }
-            }}
-        ]
-        
-        results = list(mongo_db['QuizSessions'].aggregate(pipeline))
-        scores = []
-        for r in results:
-            quiz_id = str(r['_id']).replace('subcourse_', '') # strip prefix
-            scores.append({
-                'subcourseId': quiz_id,
-                'highestScore': r.get('highestScore', 0),
-                'officialScore': r.get('officialScore', 0)
-            })
-            
-        return Response(scores, status=status.HTTP_200_OK)
-
-
-# --- Custom Admin Panel Views ---
-# All views here require the user to have an Admin account (is_staff=True)
 
 class BulkDeleteMixin:
     @action(detail=False, methods=['delete'])
@@ -443,6 +140,8 @@ class ReadOnlyCourseViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
+        if not has_learning_access(self.request.user):
+            queryset = queryset.filter(subcourses__is_free=True, subcourses__is_active=True).distinct()
         domain_id = self.request.query_params.get('domain_id')
         if domain_id:
             queryset = queryset.filter(domain_id=domain_id)
@@ -456,7 +155,9 @@ class ReadOnlySubCourseViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         # Return all active subcourses so the app can display the curriculum for unpurchased courses
-        queryset = SubCourse.objects.filter(is_active=True).order_by('priority')
+        queryset = SubCourse.objects.filter(is_active=True, course__is_active=True).order_by('priority')
+        if not has_learning_access(self.request.user):
+            queryset = queryset.filter(is_free=True)
         
         course_id = self.request.query_params.get('course_id')
         if course_id:
@@ -465,32 +166,26 @@ class ReadOnlySubCourseViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class ReadOnlyFlashcardViewSet(viewsets.ReadOnlyModelViewSet):
-    """Read-only operations for Flashcards."""
     serializer_class = FlashcardSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        user = self.request.user
-        return Flashcard.objects.filter(
-            Q(subcourse__is_free=True) | Q(subcourse__enrollments__user=user) | Q(subcourse__course__enrollments__user=user)
-        ).distinct()
+        from .reward_rules import available_content
+        queryset = available_content(Flashcard.objects.filter(subcourse__is_active=True, subcourse__course__is_active=True), self.request.user)
+        subcourse_id = self.request.query_params.get('subcourse_id')
+        return queryset.filter(subcourse_id=subcourse_id) if subcourse_id else queryset
 
 
 class ReadOnlyMCQQuestionViewSet(viewsets.ReadOnlyModelViewSet):
-    """Read-only operations for MCQ Questions."""
     serializer_class = MCQQuestionSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        user = self.request.user
-        return MCQQuestion.objects.filter(
-            Q(subcourse__is_free=True) | Q(subcourse__enrollments__user=user) | Q(subcourse__course__enrollments__user=user)
-        ).distinct()
+        from .reward_rules import available_content
+        queryset = available_content(MCQQuestion.objects.filter(subcourse__is_active=True, subcourse__course__is_active=True), self.request.user)
+        subcourse_id = self.request.query_params.get('subcourse_id')
+        return queryset.filter(subcourse_id=subcourse_id) if subcourse_id else queryset
 
-
-
-
-# --- Shop / E-Commerce Views ---
 
 class ShopCourseViewSet(viewsets.ReadOnlyModelViewSet):
     """Lists all active courses in the shop, with pricing and purchase status."""
@@ -498,55 +193,34 @@ class ShopCourseViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ShopCourseSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if not has_learning_access(self.request.user):
+            queryset = queryset.filter(subcourses__is_free=True, subcourses__is_active=True).distinct()
+        return queryset
+
 
 class EnrollmentView(APIView):
-    """
-    Endpoint to enroll in a free sub-course or purchase a parent course.
-    Expects {"course_id": <id>} OR {"subcourse_id": <id>}
-    """
-    permission_classes = [permissions.IsAuthenticated]
+    """Compatibility endpoint: subscription access, with no course purchase or payment."""
+    permission_classes = [permissions.IsAuthenticated, HasLearningAccess]
 
     def post(self, request, *args, **kwargs):
         course_id = request.data.get('course_id')
         subcourse_id = request.data.get('subcourse_id')
-        
-        if not course_id and not subcourse_id:
-            return Response({"error": "course_id or subcourse_id is required."}, status=status.HTTP_400_BAD_REQUEST)
-            
-        if course_id:
-            try:
-                course = Course.objects.get(id=course_id, is_active=True)
-            except Course.DoesNotExist:
-                return Response({"error": "Course not found or inactive."}, status=status.HTTP_404_NOT_FOUND)
-                
-            if Enrollment.objects.filter(user=request.user, course=course).exists():
-                return Response({"error": "You are already enrolled in this course."}, status=status.HTTP_400_BAD_REQUEST)
-                
-            Enrollment.objects.create(
-                user=request.user,
-                course=course,
-                amount_paid=course.price
-            )
-            return Response({"message": "Successfully enrolled in course!"}, status=status.HTTP_201_CREATED)
-            
-        if subcourse_id:
-            try:
-                subcourse = SubCourse.objects.get(id=subcourse_id, is_active=True)
-            except SubCourse.DoesNotExist:
-                return Response({"error": "SubCourse not found or inactive."}, status=status.HTTP_404_NOT_FOUND)
-                
-            if not subcourse.is_free:
-                return Response({"error": "This sub-course is not free. You must purchase the parent course."}, status=status.HTTP_403_FORBIDDEN)
-                
-            if Enrollment.objects.filter(user=request.user, subcourse=subcourse).exists():
-                return Response({"error": "You are already enrolled in this free sub-course."}, status=status.HTTP_400_BAD_REQUEST)
-                
-            Enrollment.objects.create(
-                user=request.user,
-                subcourse=subcourse,
-                amount_paid=0.00
-            )
-            return Response({"message": "Successfully enrolled in free sub-course!"}, status=status.HTTP_201_CREATED)
+        if bool(course_id) == bool(subcourse_id):
+            return Response({'detail': 'Choose exactly one course or lesson.'}, status=400)
+        try:
+            target = Course.objects.get(pk=course_id, is_active=True) if course_id else SubCourse.objects.get(pk=subcourse_id, is_active=True)
+        except (Course.DoesNotExist, SubCourse.DoesNotExist, ValueError, TypeError):
+            return Response({'detail': 'This course or lesson is not available.'}, status=404)
+        with transaction.atomic():
+            User = type(request.user)
+            User.objects.select_for_update().get(pk=request.user.pk)
+            enrollment, created = Enrollment.objects.get_or_create(user=request.user,
+                course=target if course_id else None, subcourse=target if subcourse_id else None,
+                defaults={'amount_paid': 0})
+        return Response({'message': 'Included in your subscription.', 'amount_paid': '0.00'}, status=201 if created else 200)
+
 
 class MyEnrollmentsView(APIView):
     """
@@ -738,7 +412,8 @@ class BannerViewSet(viewsets.ModelViewSet):
     """CRUD operations for Banners."""
     queryset = Banner.objects.all().order_by('-created_at')
     serializer_class = BannerSerializer
-    permission_classes = [permissions.AllowAny]
+    def get_permissions(self):
+        return [permissions.AllowAny()] if self.request.method in permissions.SAFE_METHODS else [permissions.IsAdminUser()]
 
 
 # --- Question & Teacher Views ---
@@ -747,26 +422,24 @@ from .models import Question
 from .serializers import QuestionSerializer
 
 class StudentQuestionViewSet(viewsets.ModelViewSet):
-    """Allow students to ask questions about courses they are enrolled in."""
-    serializer_class = QuestionSerializer
+    """Students keep their question history and ask about any subscribed subject."""
+    from .serializers import StudentQuestionSerializer
+    serializer_class = StudentQuestionSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_permissions(self):
+        classes = [permissions.IsAuthenticated, HasLearningAccess]
+        return [permission() for permission in classes]
 
     def get_queryset(self):
         return Question.objects.filter(student=self.request.user).order_by('-created_at')
 
     def perform_create(self, serializer):
-        course = serializer.validated_data.get('course')
-        # Check if student is enrolled
-        is_enrolled = Enrollment.objects.filter(user=self.request.user, course=course).exists()
-        # They might be enrolled in a subcourse only, let's check both
-        if not is_enrolled:
-             is_enrolled = Enrollment.objects.filter(user=self.request.user, subcourse__course=course).exists()
-        
-        if not is_enrolled:
-             from rest_framework.exceptions import ValidationError
-             raise ValidationError({"course": "You are not enrolled in this course."})
-        
+        from rest_framework.exceptions import ValidationError
+        if not serializer.validated_data['course'].is_active:
+            raise ValidationError({'course': 'This subject is not available.'})
         serializer.save(student=self.request.user)
+
 
 class TeacherDashboardStatsView(APIView):
     """Stats for the teacher dashboard."""
@@ -821,11 +494,11 @@ class TeacherCourseViewSet(viewsets.ReadOnlyModelViewSet):
             return Course.objects.none()
         return Course.objects.filter(teachers=user).order_by('priority')
 
-class LearningTreeViewSet(viewsets.ModelViewSet):
+class LearningTreeViewSet(viewsets.ReadOnlyModelViewSet):
     """Read-only operations for Learning Tree."""
     queryset = LearningTree.objects.all()
     serializer_class = LearningTreeSerializer
-    permission_classes = [permissions.AllowAny]
+    permission_classes = [permissions.IsAuthenticated]
 
 class LearningTreeSyncView(APIView):
     """

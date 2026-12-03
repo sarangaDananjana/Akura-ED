@@ -6,6 +6,7 @@ from rest_framework_simplejwt.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.settings import api_settings
 from django.utils.translation import gettext_lazy as _
 import uuid
+from subscriptions.permissions import has_learning_access
 
 User = get_user_model()
 
@@ -22,7 +23,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         # Add custom claims
         token['auth_version'] = str(user.auth_version)
         token['is_staff'] = user.is_staff
-        token['is_premium'] = user.is_premium
+        token['is_premium'] = has_learning_access(user)
         token['role'] = user.role
         return token
 
@@ -47,7 +48,7 @@ class CustomTokenRefreshSerializer(TokenRefreshSerializer):
         access = refresh.access_token
         access['auth_version'] = str(user.auth_version)
         access['is_staff'] = user.is_staff
-        access['is_premium'] = user.is_premium
+        access['is_premium'] = has_learning_access(user)
         access['role'] = user.role
         data['access'] = str(access)
         
@@ -64,7 +65,7 @@ class CustomTokenRefreshSerializer(TokenRefreshSerializer):
             
             refresh['auth_version'] = str(user.auth_version)
             refresh['is_staff'] = user.is_staff
-            refresh['is_premium'] = user.is_premium
+            refresh['is_premium'] = has_learning_access(user)
             refresh['role'] = user.role
             data['refresh'] = str(refresh)
             
@@ -72,11 +73,28 @@ class CustomTokenRefreshSerializer(TokenRefreshSerializer):
 
 
 class UserSerializer(serializers.ModelSerializer):
+    is_premium = serializers.SerializerMethodField()
+
+    def get_is_premium(self, user):
+        return has_learning_access(user)
+
+    def validate_daily_flashcard_limit(self, value):
+        if not 1 <= value <= 100:
+            raise serializers.ValidationError('Choose a daily goal between 1 and 100 activities.')
+        return value
+
+    def validate_phone_number(self, value):
+        if self.instance and hasattr(self.instance, 'subscription'):
+            from subscriptions.services import normalize_phone
+            if normalize_phone(value) != self.instance.subscription.phone_number:
+                raise serializers.ValidationError('Your subscription number must be changed through verified account recovery.')
+        return value
+
     class Meta:
         model = User
         fields = ('id', 'username', 'email', 'first_name', 'last_name', 'phone_number', 'is_premium',
                   'daily_flashcard_limit', 'is_staff', 'is_active', 'profile_photo', 'role')
-        read_only_fields = ('id',)
+        read_only_fields = ('id', 'username', 'email', 'is_premium', 'is_staff', 'is_active', 'role')
 
 
 class UserCreateSerializer(serializers.ModelSerializer):
