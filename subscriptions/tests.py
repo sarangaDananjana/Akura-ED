@@ -85,7 +85,7 @@ class SubscriptionFlowTests(TestCase):
     def test_accepted_pin_waits_for_registration_and_rechecks_without_another_otp(self):
         challenge = self.otp_request().data['challenge_id']
         OtpChallenge.objects.filter(pk=challenge).update(attempts=2)
-        pending = {'statusCode': 'S1000', 'subscriptionStatus': 'PENDING',
+        pending = {'statusCode': 'S1000', 'subscriptionStatus': 'INITIAL CHARGING PENDING',
                    'subscriberId': 'tel:masked-test-subscriber'}
         with patch('subscriptions.client.IdeamartClient.post', return_value=pending) as provider:
             response = self.verify(challenge)
@@ -105,7 +105,7 @@ class SubscriptionFlowTests(TestCase):
 
         with patch('subscriptions.client.IdeamartClient.verify_otp') as resend, \
              patch('subscriptions.client.IdeamartClient.get_status', side_effect=[
-                 {'subscriptionStatus': 'CHARGE'}, {'subscriptionStatus': 'REGISTERED'},
+                 {'subscriptionStatus': 'INITIAL CHARGING PENDING'}, {'subscriptionStatus': 'REGISTERED'},
              ]) as status:
             self.assertEqual(self.verify(challenge, '123457').status_code, 429)
             self.assertEqual(self.verify(challenge).status_code, 409)
@@ -305,6 +305,7 @@ class SubscriptionFlowTests(TestCase):
     def test_text_login_does_not_send_sms_for_pending_unregistered_or_unavailable_carrier(self):
         sub = self.registered()
         cases = [({'subscriptionStatus': 'PENDING'}, 409, 'registration_pending'),
+                 ({'subscriptionStatus': 'INITIAL CHARGING PENDING'}, 409, 'registration_pending'),
                  ({'subscriptionStatus': 'UNREGISTERED'}, 404, 'no_subscription'),
                  ({}, 503, 'registration_check_unavailable')]
         for result, status, code in cases:
@@ -489,6 +490,7 @@ class SubscriptionFlowTests(TestCase):
     def test_charge_notification_alone_does_not_prove_payment(self):
         sub = self.registered(paid=False)
         self.assertEqual(self.callback(status='CHARGE').status_code, 200)
+        self.assertEqual(self.callback(status='INITIAL CHARGING PENDING').status_code, 200)
         sub.refresh_from_db()
         self.assertFalse(sub.has_access)
 

@@ -17,6 +17,13 @@ from uuid import uuid4
 MOBILE_METADATA = {"client": "MOBILEAPP", "device": "Android device", "os": "Android"}
 STATUS_CODE = re.compile(r"[SE][0-9]{4}")
 REGISTRATION_STATUS = re.compile(r"[A-Z][A-Z _-]{0,31}")
+CALLBACK_ROOT = "https://www.akuraedu.com/webhooks/ideamart"
+CALLBACK_RESULTS = {
+    (400, "Invalid subscriber identifier."): "authenticated_and_validated",
+    (403, "Invalid callback credentials."): "credentials_rejected",
+    (403, "Invalid application."): "application_rejected",
+    (403, "Callback source is not allowed."): "source_ip_rejected",
+}
 
 
 def report(stage, **values):
@@ -126,26 +133,64 @@ def read_local_subscription(phone):
     return local
 
 
-def report_callbacks(identifiers):
+def report_callbacks(identifiers=None):
     from django.db import DatabaseError
     from subscriptions.models import IdeamartEvent
 
+    events = IdeamartEvent.objects.filter(kind="subscription")
+    if identifiers is not None:
+        events = events.filter(subscriber_id__in=identifiers)
     try:
-        events = list(IdeamartEvent.objects.filter(
-            kind="subscription", subscriber_id__in=identifiers,
-        ).order_by("-received_at").values_list("received_at", "state", "attempts", "payload__status")[:5])
+        recent = list(
+            events.order_by("-received_at").values_list("received_at", "state", "attempts", "payload__status")[:5]
+        )
     except DatabaseError as error:
         report("django_subscription_callbacks", lookupError=type(error).__name__)
         return
-    report("django_subscription_callbacks", recentMatchingEvents=[
+    entries = [
         {
             "receivedAt": received.isoformat(),
             "workerState": state,
             "attempts": attempts,
             "subscriptionStatus": status_field(status, REGISTRATION_STATUS),
         }
-        for received, state, attempts, status in events
-    ])
+        for received, state, attempts, status in recent
+    ]
+    field = "recentEvents" if identifiers is None else "recentMatchingEvents"
+    report("django_subscription_callbacks", **{field: entries})
+
+
+def check_callback_urls():
+    import requests
+    from django.conf import settings
+    from subscriptions.client import is_placeholder
+
+    if any(is_placeholder(value) for value in (settings.IDEAMART_APP_ID, settings.IDEAMART_CALLBACK_TOKEN)):
+        report("callback_configuration", ready=False)
+        return
+    for route in ("subscription", "charging", "sms-mo"):
+        try:
+            # Omitting the subscriber identifier reaches validation without queuing an event.
+            response = requests.post(
+                f"{CALLBACK_ROOT}/{route}",
+                json={"applicationId": settings.IDEAMART_APP_ID},
+                headers={"X-Ideamart-Callback-Token": settings.IDEAMART_CALLBACK_TOKEN},
+                timeout=settings.IDEAMART_TIMEOUT_SECONDS,
+                allow_redirects=False,
+            )
+        except requests.RequestException as error:
+            report("callback_probe", route=route, transportError=type(error).__name__)
+            continue
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        detail = body.get("detail") if isinstance(body, dict) else None
+        if not isinstance(detail, str):
+            detail = ""
+        result = CALLBACK_RESULTS.get((response.status_code, detail), "unexpected_response")
+        report("callback_probe", route=route, httpStatus=response.status_code, result=result)
+    report_callbacks()
 
 
 def check_status(client, stage, identifiers, sensitive):
@@ -199,9 +244,11 @@ def run_probe(phone, status_only):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--status-only", action="store_true", help="Check registration and callback records without sending an OTP.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--status-only", action="store_true", help="Check registration and callback records without sending an OTP.")
+    mode.add_argument("--check-callbacks", action="store_true", help="Check live callback endpoints and list recent subscription events.")
     args = parser.parse_args()
-    if not sys.stdin.isatty():
+    if not args.check_callbacks and not sys.stdin.isatty():
         parser.error("Run in an interactive terminal so PIN input can be hidden.")
     root = Path.cwd()
     if not root.joinpath("manage.py").is_file():
@@ -212,6 +259,10 @@ def main():
     import django
 
     django.setup()
+    if args.check_callbacks:
+        check_callback_urls()
+        return
+
     from django.conf import settings
     from subscriptions.client import BillingUnavailable, IdeamartClient
     from subscriptions.services import FlowError, normalize_phone

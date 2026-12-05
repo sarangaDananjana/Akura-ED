@@ -72,6 +72,16 @@ class WebhookTests(TestCase):
         response = self.client.post('/webhooks/ideamart/sms-mo/', {'applicationId': 'APP_TEST', 'sourceAddress': self.sub.subscriber_id, 'message': 'hello'}, format='json', HTTP_X_IDEAMART_CALLBACK_TOKEN='callback-secret')
         self.assertEqual(response.json(), ACK)
 
+    def test_authenticated_probe_with_no_subscriber_is_rejected_without_queuing(self):
+        for kind in ('subscription', 'charging', 'sms-mo'):
+            response = self.client.post(
+                f'/webhooks/ideamart/{kind}', {'applicationId': 'APP_TEST'},
+                format='json', HTTP_X_IDEAMART_CALLBACK_TOKEN='callback-secret',
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json(), {'detail': 'Invalid subscriber identifier.'})
+        self.assertFalse(IdeamartEvent.objects.exists())
+
     def test_post_only_and_malformed_json(self):
         self.assertEqual(self.client.get('/webhooks/ideamart/sms-mo').status_code, 405)
         self.assertEqual(self.client.post('/webhooks/ideamart/sms-mo?token=callback-secret', 'null', content_type='application/json').status_code, 400)
@@ -97,9 +107,10 @@ class WebhookTests(TestCase):
         self.assertTrue(self.sub.renewal_enabled)
 
     def test_subscription_registration_and_charge_state_never_grant_payment(self):
-        for status in ['REGISTERED', 'CHARGE']:
-            self.send('subscription', status=status)
-            process_events()
+        for status in ('REGISTERED', 'CHARGE', 'INITIAL CHARGING PENDING'):
+            self.assertEqual(self.send('subscription', status=status).json(), ACK)
+            self.assertEqual(process_events(), 1)
+        self.assertEqual(IdeamartEvent.objects.filter(state='processed').count(), 3)
         self.sub.refresh_from_db()
         self.assertFalse(self.sub.has_access)
 

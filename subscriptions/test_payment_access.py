@@ -27,7 +27,7 @@ class PaymentAccessTests(TestCase):
         return result
 
     def test_registered_and_charge_status_do_not_prove_daily_payment(self):
-        for status in ('REGISTERED', 'CHARGE', 'PENDING'):
+        for status in ('REGISTERED', 'CHARGE', 'PENDING', 'INITIAL CHARGING PENDING'):
             with self.subTest(status=status):
                 result = self.check(status)
                 self.assertEqual(result.status_code, 200)

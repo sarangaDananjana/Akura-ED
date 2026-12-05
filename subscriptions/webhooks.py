@@ -15,7 +15,7 @@ from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .client import is_definitive_debit_failure, is_placeholder
+from .client import PENDING_REGISTRATION_STATUSES, is_definitive_debit_failure, is_placeholder
 from .models import Charge, IdeamartEvent, Subscription
 from .services import complete_charge
 
@@ -167,7 +167,7 @@ def _apply(event):
     elif status == 'REGISTERED':
         sub.provider_registered = True
         # A lifecycle message never establishes payment or fresh billing consent.
-    elif status not in ('PENDING', 'CHARGE'):
+    elif status not in PENDING_REGISTRATION_STATUSES:
         return 'ignored', 'Unknown lifecycle state retained for review.'
     sub.provider_frequency = string(data, 'frequency')[:64]
     if occurred:

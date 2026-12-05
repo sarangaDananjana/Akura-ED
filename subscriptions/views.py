@@ -224,7 +224,7 @@ class ProviderNotificationView(APIView):
         provider_status = data.get('status')
         subscriber_id = str(data.get('subscriberId', ''))
         timestamp = str(data.get('timeStamp', ''))
-        if provider_status not in ('REGISTERED', 'UNREGISTERED', 'PENDING', 'CHARGE') or not subscriber_id.startswith('tel:'):
+        if provider_status not in ('REGISTERED', 'UNREGISTERED', *PENDING_REGISTRATION_STATUSES) or not subscriber_id.startswith('tel:'):
             return Response({'detail': 'Invalid subscription notification.'}, status=400)
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         with transaction.atomic():

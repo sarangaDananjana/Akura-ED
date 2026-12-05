@@ -9,7 +9,7 @@ from django.utils.translation import get_language
 
 
 logger = logging.getLogger(__name__)
-PENDING_REGISTRATION_STATUSES = ('PENDING', 'CHARGE', 'PENDING CHARGE')
+PENDING_REGISTRATION_STATUSES = ('PENDING', 'CHARGE', 'PENDING CHARGE', 'INITIAL CHARGING PENDING')
 
 
 class BillingUnavailable(APIException):
