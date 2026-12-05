@@ -1,4 +1,4 @@
-from rest_framework import viewsets, generics, permissions, status
+from rest_framework import viewsets, permissions, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
@@ -12,7 +12,7 @@ from django.shortcuts import render
 from django.views import View
 from rest_framework.decorators import action
 from learning.models import Course, Enrollment
-from .serializers import CustomTokenObtainPairSerializer, CustomTokenRefreshSerializer, UserSerializer, UserCreateSerializer, AdminUserDetailSerializer
+from .serializers import CustomTokenObtainPairSerializer, CustomTokenRefreshSerializer, UserSerializer, AdminUserDetailSerializer
 from .utils import generate_otp_code, send_otp_sms
 import uuid
 
@@ -29,13 +29,6 @@ class CustomTokenObtainPairView(TokenObtainPairView):
 class CustomTokenRefreshView(TokenRefreshView):
     """Refresh endpoint preserving custom claims."""
     serializer_class = CustomTokenRefreshSerializer
-
-
-class RegisterView(generics.CreateAPIView):
-    """Endpoint for user registration."""
-    queryset = User.objects.all()
-    permission_classes = (permissions.AllowAny,)
-    serializer_class = UserCreateSerializer
 
 
 class UserMeView(APIView):

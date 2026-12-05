@@ -70,18 +70,18 @@ Only eligible renewals count toward a worker batch. Payments awaiting confirmati
 
 1. The app loads the server plan and shows the exact recurring price. It requires consent before sending a code.
 2. Registration OTP uses `/subscription/otp/request`, stores the provider reference on the backend, then verifies through `/subscription/otp/verify`.
-3. Verification returns `REGISTERED` and the masked subscriber ID. The backend binds that verified identity to the student account.
+3. When Ideamart accepts the PIN and reports `PENDING` or `CHARGE`, the app shows **Waiting for Ideamart**. After the confirmation SMS, **Check registration** calls `/subscription/getStatus` through the backend using the same verified challenge. When Ideamart reports `REGISTERED`, the backend binds the subscriber to the student account. A confirmed registration without the provider subscriber ID can sign in. Recover the provider link before charging.
 4. A due charge uses `/caas/direct/debit` with a unique 32-character `externalTrxId`, `amount: "8.00"`, `currency: "LKR"`, and `paymentInstrument: "MobileAccount"`.
 5. Only `S1000` with the matching external transaction ID and an internal transaction ID grants paid access.
 6. Further sign-ins within the paid period do not debit again. The server worker handles future daily renewals.
 
 ### Returning phone sign-in
 
-Use **Already registered? Sign in** when the JWT refresh token has expired. The app requests a five-minute Text.lk code through `/api/subscriptions/otp/login/request/` and verifies it through `/api/subscriptions/otp/login/verify/`. A valid code issues a new access and refresh token. Existing members keep their account and confirmed paid period. Sign-in leaves billing and consent alone.
+Use **Already registered? Sign in** or follow the phone sign-in screen when the JWT session ends. The backend checks `/subscription/getStatus` before sending a five-minute Text.lk code through `/api/subscriptions/otp/login/request/`. It checks that registration is still current when the code is verified through `/api/subscriptions/otp/login/verify/`. A valid code issues new access and refresh tokens for the same linked account and preserves its paid period.
 
-Ideamart registration OTP can return `E1351` for an already registered number. The app switches to the Text.lk sign-in code. If the number has no Exam Podda account yet, SMS verification creates a student account with free access. Paid access requires a verified Ideamart subscriber link and a confirmed payment. Use **Get subscription help** to recover a missing link.
+Ideamart can return `E1351` for an already registered number. After checking registration, the app offers Text.lk sign-in. If the number has no linked Exam Podda account, SMS verification creates a student account with free access. Paid access requires a verified Ideamart subscriber link and a confirmed payment. Use **Get subscription help** to recover a missing link.
 
-Set the server-only `TEXT_LK_API_KEY` to the key used by GameKade and set `TEXT_LK_SENDER_ID="One Mind"` or the approved sender ID for that key. The same key also supports legacy password recovery. Deploy the updated backend and run its migrations before distributing the updated Flutter app. On Compose, `docker compose up -d --build web billing callbacks` applies the migration at web startup.
+Set the server-only `TEXT_LK_API_KEY` and its approved `TEXT_LK_SENDER_ID`. Deploy the updated backend before distributing the updated Flutter app. On Compose, `docker compose up -d --build web billing callbacks` runs migrations at web startup. For a registration that remains pending, confirm webhook delivery in the portal and check the provider response code in the backend log. Share only the status code and registration status when troubleshooting.
 
 Registration challenges expire locally after ten minutes and returning-user codes after five minutes. Both permit three attempts. The phone cooldown is one minute. Sinhala and English error messages are selected from the app's language header.
 
@@ -104,7 +104,7 @@ Subscription `REGISTERED` or `CHARGE` notifications alone do not prove that a pa
 
 ## Existing accounts and progress
 
-Existing students can use their username/password once, then verify their subscription number to keep the same user ID. New phone accounts have no password requirement. The existing recovery SMS endpoint remains available for old accounts and uses the optional `TEXT_LK_API_KEY` configuration.
+Student sign-in uses phone OTP. Existing students with a verified subscription link keep the same user ID and study history. If an older account needs to be linked, verify ownership and the matching subscriber ID with support before moving data. Teachers and administrators use their existing web login.
 
 If the existing deployment has Mongo progress, set its `MONGO_URI` and run the idempotent importer after migrations:
 

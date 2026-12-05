@@ -15,6 +15,12 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     """Custom JWT Serializer to include extra user data in the token payload."""
     @classmethod
     def get_token(cls, user):
+        if user.role == 'student' and not (user.is_staff or user.is_superuser):
+            raise AuthenticationFailed(_('Sign in with your mobile number.'), code='phone_sign_in_required')
+        return cls.issue_token(user)
+
+    @classmethod
+    def issue_token(cls, user):
         # Rotate auth_version on login to invalidate old sessions
         user.auth_version = uuid.uuid4()
         user.save(update_fields=['auth_version'])

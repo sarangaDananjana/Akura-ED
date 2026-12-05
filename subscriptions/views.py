@@ -13,11 +13,14 @@ from rest_framework.response import Response
 from backend.throttles import TrustedScopedRateThrottle as ScopedRateThrottle
 from rest_framework.views import APIView
 from users.serializers import CustomTokenObtainPairSerializer, UserSerializer
-from .client import current_plan, is_placeholder, IdeamartClient, ProviderError
+from .client import current_plan, is_placeholder, IdeamartClient, ProviderError, PENDING_REGISTRATION_STATUSES
 from .models import Subscription, OtpChallenge, Charge, ProviderNotification
 from .permissions import has_learning_access
 from .serializers import OtpRequestSerializer, OtpVerifySerializer, PhoneLoginRequestSerializer
-from .services import request_otp, request_phone_login, verify_otp, charge_if_due, cancel_subscription, has_current_renewal, FlowError
+from .services import (
+    request_otp, request_phone_login, verify_otp, charge_if_due, cancel_subscription,
+    has_current_renewal, FlowError, RegistrationPending,
+)
 
 
 def subscription_snapshot(user):
@@ -114,8 +117,12 @@ class OtpVerifyView(APIView):
     def post(self, request):
         serializer = OtpVerifySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user, _, _, created_account = verify_otp(**serializer.validated_data, login_only=self.login_only)
-        token = CustomTokenObtainPairSerializer.get_token(user)
+        result = verify_otp(**serializer.validated_data, login_only=self.login_only)
+        if result is None:
+            pending = RegistrationPending()
+            return Response(pending.detail, status=pending.status_code)
+        user, _, _, created_account = result
+        token = CustomTokenObtainPairSerializer.issue_token(user)
         return Response({'access': str(token.access_token), 'refresh': str(token),
                          'user': UserSerializer(user, context={'request': request}).data,
                          'subscription': subscription_snapshot(user), 'created_account': created_account})
@@ -146,7 +153,7 @@ class CheckPaymentView(APIView):
                 raise FlowError('Could not verify your mobile subscription. Please try again.',
                                 'provider_unavailable', 503)
             provider_status = result.get('subscriptionStatus')
-            if provider_status not in ('REGISTERED', 'UNREGISTERED', 'PENDING', 'CHARGE'):
+            if provider_status not in ('REGISTERED', 'UNREGISTERED', *PENDING_REGISTRATION_STATUSES):
                 raise FlowError('The mobile network has not confirmed your subscription status.',
                                 'provider_unavailable', 503)
             with transaction.atomic():

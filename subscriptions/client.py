@@ -9,6 +9,7 @@ from django.utils.translation import get_language
 
 
 logger = logging.getLogger(__name__)
+PENDING_REGISTRATION_STATUSES = ('PENDING', 'CHARGE', 'PENDING CHARGE')
 
 
 class BillingUnavailable(APIException):
@@ -124,13 +125,16 @@ class IdeamartClient:
 
         status = result.get('subscriptionStatus')
         subscriber = result.get('subscriberId')
-        valid_subscriber = isinstance(subscriber, str) and subscriber.startswith('tel:') and len(subscriber) > 4
-        if status != 'REGISTERED' or not valid_subscriber:
-            safe_status = status if status in ('REGISTERED', 'UNREGISTERED', 'PENDING', 'CHARGE') else 'missing_or_other'
-            logger.warning('Ideamart OTP verification returned S1000: subscription_status=%s valid_subscriber=%s',
-                           safe_status, valid_subscriber)
-            raise ProviderError('invalid_response', uncertain=True)
-        return result
+        valid_subscriber = (isinstance(subscriber, str) and subscriber.startswith('tel:')
+                            and 4 < len(subscriber) <= 255 and not any(c.isspace() for c in subscriber))
+        if status in ('REGISTERED', *PENDING_REGISTRATION_STATUSES) and (valid_subscriber or subscriber in (None, '')):
+            return result
+        if status in (None, '') and valid_subscriber:
+            return result
+        safe_status = status if status in ('REGISTERED', 'UNREGISTERED', *PENDING_REGISTRATION_STATUSES) else 'missing_or_other'
+        logger.warning('Ideamart OTP verification returned S1000: subscription_status=%s valid_subscriber=%s',
+                       safe_status, valid_subscriber)
+        raise ProviderError('invalid_response', uncertain=True)
 
     def send_login_otp(self, subscriber_id, otp):
         response = self.require_success(self.post('/sms/send', {

@@ -99,22 +99,15 @@ The backend wrapper also sets the privacy, terms, and support links to the local
 
 ## 3. Sign in and test
 
-On the app login screen, select **Use my existing username**. If an older test
-session is signed in, sign out first.
+For the student sign-in UI, run the Flutter preview with `--dart-define=APP_PREVIEW=true --dart-define=PREVIEW_SCREEN=login` and enter `000000`. Use the Django subscription tests below to exercise the paired API with mocked Ideamart and Text.lk responses.
 
 | Use | Username | Initial password |
 | --- | --- | --- |
-| Student app | `localstudent` | `AkuraLocal123!` |
 | Browser admin | `localadmin` | `AkuraLocal123!` |
 
-These are local sample accounts. The student has a manually granted 30-day access
-period, with provider registration and renewal disabled. Starting the backend again
-extends that local period and keeps your lesson progress and any changed passwords.
+The seeded `localstudent` has a sample access period for backend development. The standalone Flutter preview has its own sample student and lessons.
 
-Try the `[LOCAL TEST] Mathematics` subject and `Basic arithmetic (local test)` lesson.
-It contains seven regular questions and cards, plus three exclusive questions and cards for a 3-day study streak. Test signing in, downloading content,
-answering a test, rating flashcards, and checking XP, Energy, progress, and the garden.
-Use the browser admin to add your own content.
+The browser admin includes the `[LOCAL TEST] Mathematics` subject and `Basic arithmetic (local test)` lesson. It contains seven regular questions and cards, plus three exclusive questions and cards for a 3-day study streak. Use the browser admin to add your own content.
 
 Work on `development/student-engagement` in both projects. Tests earn XP for the
 leaderboard; flashcard reviews earn Energy for the tree. Ten accepted reviews earn
@@ -123,8 +116,7 @@ study streaks count either activity. Teachers can mark questions and cards as
 exclusive 3-day streak rewards in either admin interface. These rewards appear
 automatically in eligible lessons, with up to three extra items per session.
 
-This is normal app mode connected to Django. `APP_PREVIEW=true` uses the app's
-standalone sample preview and disables API requests, so leave it false for backend tests.
+Run normal app mode against an Ideamart test environment for an end-to-end phone sign-in. Use Django's test runner for backend checks on this PC.
 
 Real SMS, Ideamart OTP, billing, and legacy MongoDB access are disabled in local
 settings. The sample access period lets you test learning without making a payment.
@@ -166,9 +158,7 @@ available, import a separate test copy and copy its uploaded media into local st
 * **App cannot reach the backend:** check the PC's public API address first, then
   `http://10.0.2.2:8000/api/subscriptions/plan/` in the emulator browser. Rebuild with
   the local wrapper so the API address and debug HTTP permission are applied.
-* **Login or an old cached session fails:** sign out and use `localstudent` through
-  **Use my existing username**. Server account credentials belong to the separate
-  server database.
+* **Phone OTP is unavailable on the local backend:** run the standalone app preview or point a test build at a provisioned backend with Ideamart and Text.lk configured.
 * **Emulator has too little storage:** select `Pixel_10_Pro_Exam_Podda`; the original
   `Pixel_10_Pro` profile previously ran out of storage.
 * **Missing Flutter packages:** run the app's existing
