@@ -12,15 +12,12 @@ class SubscriptionAdmin(admin.ModelAdmin):
     def has_add_permission(self, request):
         return False
 
-    def has_delete_permission(self, request, obj=None):
-        return False
-
 
 @admin.register(Charge)
 class ChargeAdmin(admin.ModelAdmin):
     list_display = ['external_transaction_id', 'subscription', 'amount', 'status', 'created_at']
     list_filter = ['status']
-    search_fields = ['external_transaction_id', 'internal_transaction_id']
+    search_fields = ['external_transaction_id', 'internal_transaction_id', 'subscriber_id']
     readonly_fields = [field.name for field in Charge._meta.fields]
 
     def has_add_permission(self, request):

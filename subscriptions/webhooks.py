@@ -113,9 +113,9 @@ def _apply(event):
             external_transaction_id=string(data, 'externalTrxId')).first()
         if charge is None:
             raise ValueError('Awaiting matching local charge.')
-        sub = Subscription.objects.select_for_update().get(pk=charge.subscription_id)
         internal = string(data, 'internalTrxId')
-        if sub.subscriber_id != event.subscriber_id:
+        subscriber_id = charge.subscriber_id or (charge.subscription.subscriber_id if charge.subscription_id else '')
+        if subscriber_id != event.subscriber_id:
             return 'ignored', 'Subscriber does not match the charge.'
         if charge.internal_transaction_id and internal and charge.internal_transaction_id != internal:
             return 'ignored', 'Gateway reference does not match the charge.'
@@ -124,7 +124,12 @@ def _apply(event):
             return 'ignored', 'Success has no gateway transaction reference.'
         if code != 'S1000' and not is_definitive_debit_failure(code):
             return 'ignored', 'Charging outcome requires confirmation.'
-        if Charge.objects.filter(subscription=sub, period_start=charge.period_start, status=Charge.Status.SUCCEEDED).exclude(pk=charge.pk).exists():
+        completed = Charge.objects.filter(period_start=charge.period_start, status=Charge.Status.SUCCEEDED)
+        if charge.subscription_id is not None:
+            completed = completed.filter(subscription_id=charge.subscription_id)
+        else:
+            completed = completed.filter(subscription__isnull=True, subscriber_id=subscriber_id)
+        if completed.exclude(pk=charge.pk).exists():
             return 'ignored', 'This billing period is already confirmed.'
         complete_charge(charge.pk, Charge.Status.SUCCEEDED if code == 'S1000' else Charge.Status.FAILED,
                         code, string(data, 'statusDetail'), internal, evidence=f'Ideamart callback {event.fingerprint}')

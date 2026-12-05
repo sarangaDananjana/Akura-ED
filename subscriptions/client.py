@@ -161,7 +161,7 @@ class IdeamartClient:
 
     def debit(self, charge):
         payload = {
-            'subscriberId': charge.subscription.subscriber_id,
+            'subscriberId': charge.subscriber_id,
             'externalTrxId': charge.external_transaction_id,
             'paymentInstrument': 'MobileAccount', 'amount': str(charge.amount), 'currency': 'LKR',
         }

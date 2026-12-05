@@ -79,7 +79,11 @@ class Charge(models.Model):
         FAILED = 'failed', 'Rejected by provider'
         UNKNOWN = 'unknown', 'Needs provider reconciliation'
 
-    subscription = models.ForeignKey(Subscription, related_name='charges', on_delete=models.PROTECT)
+    subscription = models.ForeignKey(Subscription, related_name='charges', null=True, blank=True,
+                                     on_delete=models.SET_NULL)
+    billed_user = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='subscription_charges',
+                                    null=True, blank=True, on_delete=models.SET_NULL)
+    subscriber_id = models.CharField(max_length=255, blank=True, db_index=True)
     external_transaction_id = models.CharField(max_length=32, unique=True, default=transaction_id)
     internal_transaction_id = models.CharField(max_length=255, blank=True)
     period_start = models.DateTimeField()

@@ -202,7 +202,7 @@ class RetryPaymentView(APIView):
 
 class HistoryView(APIView):
     def get(self, request):
-        records = Charge.objects.filter(subscription__user=request.user)[:30]
+        records = Charge.objects.filter(billed_user=request.user)[:30]
         return Response([{'id': item.pk, 'amount': str(item.amount), 'currency': item.currency,
                           'status': item.status, 'created_at': item.created_at,
                           'reference': item.external_transaction_id[-8:]} for item in records])

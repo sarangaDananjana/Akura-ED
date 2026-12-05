@@ -31,6 +31,10 @@ class Command(BaseCommand):
             cancel_subscription(subscription_id)
 
         subscription_charges = Charge.objects.filter(subscription_id=OuterRef('pk'))
+        detached_unresolved = Charge.objects.filter(
+            subscription__isnull=True, subscriber_id=OuterRef('subscriber_id'),
+            status__in=(Charge.Status.PENDING, Charge.Status.UNKNOWN),
+        )
         latest_attempt = subscription_charges.filter(
             period_start=OuterRef('next_billing_at'),
         ).order_by('-attempt')
@@ -43,6 +47,7 @@ class Command(BaseCommand):
         ).exclude(subscriber_id='').filter(
             Q(paid_through__isnull=True) | Q(paid_through__lte=now),
             ~Exists(subscription_charges.filter(status__in=(Charge.Status.PENDING, Charge.Status.UNKNOWN))),
+            ~Exists(detached_unresolved),
         ).annotate(
             latest_status=Subquery(latest_attempt.values('status')[:1]),
             latest_retry_after=Subquery(latest_attempt.values('retry_after')[:1]),

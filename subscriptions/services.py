@@ -6,6 +6,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.hashers import make_password, check_password
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import APIException
 from users.utils import generate_otp_code, send_text_login_sms, SmsDeliveryUncertain
@@ -313,18 +314,27 @@ def _verify_text_code(challenge, otp):
 def charge_if_due(subscription_id, explicit_retry=False):
     now = timezone.now()
     with transaction.atomic():
-        sub = Subscription.objects.select_for_update().get(pk=subscription_id)
-        if not sub.user_id or not sub.user.is_active or not sub.renewal_enabled or not sub.provider_registered or not sub.subscriber_id:
+        sub = Subscription.objects.select_for_update().filter(pk=subscription_id).first()
+        if not sub or not sub.user_id or not sub.user.is_active or not sub.renewal_enabled or not sub.provider_registered or not sub.subscriber_id:
             return None
         if sub.paid_through and sub.paid_through > now:
             return None
         if not has_current_renewal(sub, current_plan()):
             return None
         IdeamartClient().ensure_configured()
-        # A cancellation can reset the next billing date while a debit is unresolved.
-        unresolved = sub.charges.filter(status__in=(Charge.Status.PENDING, Charge.Status.UNKNOWN)).first()
+        # Deletion can detach a payment while the carrier is still confirming it.
+        detached = Q(subscription__isnull=True, subscriber_id=sub.subscriber_id)
+        unresolved = Charge.objects.filter(Q(subscription=sub) | detached,
+            status__in=(Charge.Status.PENDING, Charge.Status.UNKNOWN)).first()
         if unresolved:
             return unresolved
+        previous_payment = Charge.objects.filter(
+            detached, status=Charge.Status.SUCCEEDED, completed_at__gt=now - timedelta(days=1),
+        ).order_by('-completed_at').first()
+        if previous_payment:
+            _grant_paid_period(sub, previous_payment.completed_at)
+            sub.save(update_fields=['paid_through', 'next_billing_at', 'status', 'updated_at'])
+            return previous_payment
         period_start = sub.next_billing_at or now
         latest = sub.charges.filter(period_start=period_start).first()
         if latest:
@@ -337,7 +347,8 @@ def charge_if_due(subscription_id, explicit_retry=False):
         sub.next_billing_at = period_start
         sub.status = Subscription.Status.PAST_DUE if sub.paid_through else Subscription.Status.PENDING
         sub.save(update_fields=['next_billing_at', 'status', 'updated_at'])
-        charge = Charge.objects.create(subscription=sub, period_start=period_start,
+        charge = Charge.objects.create(subscription=sub, billed_user_id=sub.user_id, subscriber_id=sub.subscriber_id,
+                                       period_start=period_start,
                                        attempt=latest.attempt + 1 if latest else 1, amount=sub.daily_amount)
     try:
         response = IdeamartClient().debit(charge)
@@ -365,7 +376,9 @@ def complete_charge(charge_id, result_status, code='', detail='', internal_id=''
             return charge
         if charge.status == Charge.Status.UNKNOWN and not evidence:
             return charge
-        sub = Subscription.objects.select_for_update().get(pk=charge.subscription_id)
+        sub = None
+        if charge.subscription_id is not None:
+            sub = Subscription.objects.select_for_update().get(pk=charge.subscription_id)
         now = timezone.now()
         charge.status = result_status
         charge.provider_status_code = str(code)[:32]
@@ -376,23 +389,31 @@ def complete_charge(charge_id, result_status, code='', detail='', internal_id=''
         if result_status == Charge.Status.FAILED:
             charge.retry_after = now + timedelta(seconds=settings.IDEAMART_CHARGE_RETRY_SECONDS)
         charge.save()
+        if sub is None:
+            return charge
         if result_status == Charge.Status.SUCCEEDED:
-            sub.paid_through = now + timedelta(days=1)
-            sub.next_billing_at = sub.paid_through if sub.renewal_enabled else None
-            if sub.renewal_enabled:
-                sub.status = Subscription.Status.ACTIVE
-            if sub.user_id:
-                get_user_model().objects.filter(pk=sub.user_id).update(is_premium=True)
+            _grant_paid_period(sub, now)
         elif sub.renewal_enabled:
             sub.status = Subscription.Status.PAST_DUE
         sub.save()
         return charge
 
 
+def _grant_paid_period(sub, completed_at):
+    sub.paid_through = completed_at + timedelta(days=1)
+    sub.next_billing_at = sub.paid_through if sub.renewal_enabled else None
+    if sub.renewal_enabled:
+        sub.status = Subscription.Status.ACTIVE
+    if sub.user_id:
+        get_user_model().objects.filter(pk=sub.user_id).update(is_premium=True)
+
+
 def cancel_subscription(subscription_id):
     # Stop app-managed renewal immediately, even when the provider is unreachable.
     with transaction.atomic():
-        sub = Subscription.objects.select_for_update().get(pk=subscription_id)
+        sub = Subscription.objects.select_for_update().filter(pk=subscription_id).first()
+        if sub is None:
+            return None
         sub.renewal_enabled = False
         sub.next_billing_at = None
         sub.cancelled_at = sub.cancelled_at or timezone.now()
@@ -404,8 +425,8 @@ def cancel_subscription(subscription_id):
         except (ProviderError, BillingUnavailable):
             return sub
         with transaction.atomic():
-            sub = Subscription.objects.select_for_update().get(pk=sub.pk)
-            if not sub.renewal_enabled:
+            sub = Subscription.objects.select_for_update().filter(pk=sub.pk).first()
+            if sub and not sub.renewal_enabled:
                 sub.provider_registered = False
                 sub.status = Subscription.Status.CANCELLED
                 sub.save()
