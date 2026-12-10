@@ -13,10 +13,6 @@ def generate_otp_code():
     """Generates a 6-digit random OTP"""
     return str(100000 + secrets.randbelow(900000))
 
-def send_text_login_sms(phone, otp_code):
-    return _send_textlk_sms(phone, f'Your Exam Podda sign-in code is {otp_code}. It expires in 5 minutes.')
-
-
 def send_otp_sms(phone, otp_code):
     try:
         return _send_textlk_sms(phone, f'Your Exam Podda password reset code is {otp_code}. It expires in 5 minutes.')

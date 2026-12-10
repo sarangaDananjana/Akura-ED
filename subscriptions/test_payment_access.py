@@ -19,7 +19,7 @@ class PaymentAccessTests(TestCase):
             status='past_due', paid_through=timezone.now() - timedelta(seconds=1))
 
     def check(self, status):
-        with patch('subscriptions.views.IdeamartClient.get_status', return_value={
+        with patch('subscriptions.client.IdeamartClient.get_status', return_value={
             'statusCode': 'S1000', 'subscriptionStatus': status}), \
              patch('subscriptions.client.IdeamartClient.debit') as debit:
             result = self.client.post('/api/subscriptions/check-payment/')

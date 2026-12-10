@@ -4,6 +4,10 @@ from django.db import models
 from django.utils import timezone
 
 
+SIGN_IN_STATUSES = ('REGISTERED', 'PENDING CHARGE')
+PENDING_REGISTRATION_STATUSES = ('PENDING', 'CHARGE', 'PENDING CHARGE', 'INITIAL CHARGING PENDING')
+
+
 def transaction_id():
     return uuid.uuid4().hex
 
@@ -23,6 +27,7 @@ class Subscription(models.Model):
     subscriber_id = models.CharField(max_length=255, blank=True)
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.UNVERIFIED)
     provider_registered = models.BooleanField(default=False)
+    provider_subscription_status = models.CharField(max_length=32, blank=True)
     renewal_enabled = models.BooleanField(default=False)
     daily_amount = models.DecimalField(max_digits=8, decimal_places=2, default='8.00')
     consent_version = models.CharField(max_length=100, blank=True)
@@ -45,6 +50,23 @@ class Subscription(models.Model):
         return bool(self.user_id and self.paid_through and self.paid_through > timezone.now())
 
     @property
+    def carrier_address(self):
+        return self.subscriber_id or f'tel:{self.phone_number}'
+
+    @property
+    def has_carrier_subscription(self):
+        return self.provider_registered or self.provider_subscription_status in PENDING_REGISTRATION_STATUSES
+
+    def record_provider_status(self, status):
+        self.provider_subscription_status = status
+        self.provider_registered = status == 'REGISTERED'
+        if status == 'UNREGISTERED':
+            self.renewal_enabled = False
+            self.next_billing_at = None
+            self.status = self.Status.CANCELLED
+            self.cancelled_at = self.cancelled_at or timezone.now()
+
+    @property
     def masked_phone(self):
         return f'0{self.phone_number[2:4]}•••••{self.phone_number[-3:]}'
 
@@ -55,8 +77,7 @@ class Subscription(models.Model):
 class OtpChallenge(models.Model):
     class Mode(models.TextChoices):
         PROVIDER = 'provider', 'Ideamart registration OTP'
-        LOGIN = 'login', 'Returning subscriber sign-in OTP'
-        TEXT_LOGIN = 'text_login', 'Text.lk phone sign-in OTP'
+        LOGIN = 'login', 'Ideamart SMS sign-in OTP'
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     subscription = models.ForeignKey(Subscription, related_name='challenges', on_delete=models.CASCADE)

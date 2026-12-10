@@ -13,13 +13,13 @@ from rest_framework.response import Response
 from backend.throttles import TrustedScopedRateThrottle as ScopedRateThrottle
 from rest_framework.views import APIView
 from users.serializers import CustomTokenObtainPairSerializer, UserSerializer
-from .client import current_plan, is_placeholder, IdeamartClient, ProviderError, PENDING_REGISTRATION_STATUSES
-from .models import Subscription, OtpChallenge, Charge, ProviderNotification
+from .client import current_plan, is_placeholder
+from .models import Subscription, Charge, ProviderNotification, PENDING_REGISTRATION_STATUSES, SIGN_IN_STATUSES
 from .permissions import has_learning_access
 from .serializers import OtpRequestSerializer, OtpVerifySerializer, PhoneLoginRequestSerializer
 from .services import (
     request_otp, request_phone_login, verify_otp, charge_if_due, cancel_subscription,
-    has_current_renewal, FlowError, RegistrationPending,
+    has_current_renewal, refresh_registration, FlowError, RegistrationPending,
 )
 
 
@@ -35,10 +35,11 @@ def subscription_snapshot(user):
         'has_access': has_learning_access(user),
         'access_exempt': bool(user.is_staff or user.role in ('teacher', 'admin')),
         'provider_registered': sub.provider_registered if sub else False,
-        'provider_link_required': bool(sub and sub.provider_registered and not sub.subscriber_id),
+        'provider_subscription_status': (sub.provider_subscription_status or None) if sub else None,
+        'provider_link_required': bool(sub and sub.has_carrier_subscription and not sub.subscriber_id),
         'renewal_enabled': renewing,
         'paid_through': sub.paid_through if sub else None,
-        'next_billing_at': sub.next_billing_at if renewing else None,
+        'next_billing_at': sub.next_billing_at if renewing and sub.provider_registered else None,
         'phone_number': sub.masked_phone if sub else None,
         'server_time': timezone.now(), 'last_charge': None,
         'payment_issue': None,
@@ -84,7 +85,7 @@ class OtpRequestView(APIView):
 
 
 def otp_response(challenge):
-    login = challenge.mode == OtpChallenge.Mode.TEXT_LOGIN
+    login = not challenge.consent_version
     pending = getattr(challenge, 'delivery_pending', False)
     data = {'challenge_id': str(challenge.pk), 'expires_at': challenge.expires_at,
             'resend_after_seconds': settings.IDEAMART_OTP_COOLDOWN_SECONDS,
@@ -137,6 +138,24 @@ class SubscriptionView(APIView):
         return Response(subscription_snapshot(request.user))
 
 
+class CheckRegistrationView(APIView):
+    throttle_scope = 'payment_check'
+
+    def post(self, request):
+        user = request.user
+        if not (user.is_staff or user.role in ('teacher', 'admin')):
+            sub = Subscription.objects.filter(user=user).first()
+            if sub is None:
+                raise FlowError('Register your mobile number to enter the app.', 'no_subscription', 403)
+            sub = refresh_registration(sub.pk)
+            if sub.provider_subscription_status == 'UNREGISTERED':
+                raise FlowError('Register your mobile number to enter the app.', 'no_subscription', 403)
+            if sub.provider_subscription_status not in SIGN_IN_STATUSES:
+                raise FlowError('Ideamart is still confirming your registration.', 'registration_pending', 403)
+            user.refresh_from_db()
+        return Response(subscription_snapshot(user))
+
+
 class CheckPaymentView(APIView):
     throttle_scope = 'payment_check'
     """Refresh registration and report the confirmed paid period without debiting."""
@@ -145,34 +164,10 @@ class CheckPaymentView(APIView):
             sub = request.user.subscription
         except ObjectDoesNotExist:
             return Response(subscription_snapshot(request.user))
-        provider_status = None
-        if sub.subscriber_id:
-            try:
-                result = IdeamartClient().get_status(sub.subscriber_id)
-            except ProviderError:
-                raise FlowError('Could not verify your mobile subscription. Please try again.',
-                                'provider_unavailable', 503)
-            provider_status = result.get('subscriptionStatus')
-            if provider_status not in ('REGISTERED', 'UNREGISTERED', *PENDING_REGISTRATION_STATUSES):
-                raise FlowError('The mobile network has not confirmed your subscription status.',
-                                'provider_unavailable', 503)
-            with transaction.atomic():
-                sub = Subscription.objects.select_for_update().get(pk=sub.pk)
-                if provider_status == 'UNREGISTERED':
-                    sub.provider_registered = False
-                    sub.renewal_enabled = False
-                    sub.next_billing_at = None
-                    sub.status = Subscription.Status.CANCELLED
-                    sub.cancelled_at = sub.cancelled_at or timezone.now()
-                    sub.save()
-                elif provider_status == 'REGISTERED':
-                    # Registration does not establish a successful daily debit or renew consent.
-                    sub.provider_registered = True
-                    sub.save(update_fields=['provider_registered', 'updated_at'])
+        if sub.subscriber_id or sub.has_carrier_subscription:
+            refresh_registration(sub.pk)
         request.user.refresh_from_db()
-        snapshot = subscription_snapshot(request.user)
-        snapshot['provider_subscription_status'] = provider_status
-        return Response(snapshot)
+        return Response(subscription_snapshot(request.user))
 
 
 class CancelView(APIView):
@@ -240,15 +235,8 @@ class ProviderNotificationView(APIView):
                 except ValueError:
                     pass
                 stale = bool(event_time and sub.consented_at and event_time < sub.consented_at.replace(microsecond=0))
-                if not stale and provider_status == 'UNREGISTERED':
-                    sub.provider_registered = False
-                    sub.renewal_enabled = False
-                    sub.next_billing_at = None
-                    sub.status = Subscription.Status.CANCELLED
-                    sub.cancelled_at = sub.cancelled_at or timezone.now()
+                if not stale:
+                    sub.record_provider_status(provider_status)
                     sub.save()
-                elif not stale and provider_status == 'REGISTERED':
-                    sub.provider_registered = True
-                    sub.save(update_fields=['provider_registered', 'updated_at'])
                 # REGISTERED and CHARGE never prove payment; only matching CaaS confirmation does.
         return Response({'statusCode': 'S1000', 'statusDetail': 'Success'})

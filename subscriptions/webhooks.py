@@ -148,7 +148,7 @@ def _apply(event):
             sub.renewal_enabled = False
             sub.next_billing_at = None
             sub.cancelled_at = sub.cancelled_at or timezone.now()
-            sub.status = Subscription.Status.CANCEL_PENDING if sub.provider_registered else Subscription.Status.CANCELLED
+            sub.status = Subscription.Status.CANCEL_PENDING if sub.has_carrier_subscription else Subscription.Status.CANCELLED
             sub.save()
             # Existing billing worker retries provider cancellation independently.
         return 'processed', ''
@@ -158,17 +158,10 @@ def _apply(event):
     prior = event_time(sub.last_provider_timestamp)
     if occurred and ((prior and occurred < prior) or (sub.consented_at and occurred < sub.consented_at.replace(microsecond=0))):
         return 'ignored', 'Stale lifecycle notification.'
-    if status == 'UNREGISTERED':
-        sub.provider_registered = False
-        sub.renewal_enabled = False
-        sub.next_billing_at = None
-        sub.status = Subscription.Status.CANCELLED
-        sub.cancelled_at = sub.cancelled_at or timezone.now()
-    elif status == 'REGISTERED':
-        sub.provider_registered = True
-        # A lifecycle message never establishes payment or fresh billing consent.
-    elif status not in PENDING_REGISTRATION_STATUSES:
+    if status not in ('REGISTERED', 'UNREGISTERED', *PENDING_REGISTRATION_STATUSES):
         return 'ignored', 'Unknown lifecycle state retained for review.'
+    # A lifecycle message never establishes payment or fresh billing consent.
+    sub.record_provider_status(status)
     sub.provider_frequency = string(data, 'frequency')[:64]
     if occurred:
         sub.last_provider_timestamp = string(data, 'timeStamp')[:64]

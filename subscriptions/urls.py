@@ -8,6 +8,7 @@ urlpatterns = [
     path('otp/login/request/', views.PhoneLoginRequestView.as_view(), name='phone-login-request'),
     path('otp/login/verify/', views.PhoneLoginVerifyView.as_view(), name='phone-login-verify'),
     path('me/', views.SubscriptionView.as_view(), name='subscription-me'),
+    path('check-registration/', views.CheckRegistrationView.as_view(), name='subscription-check-registration'),
     path('check-payment/', views.CheckPaymentView.as_view(), name='subscription-check-payment'),
     path('cancel/', views.CancelView.as_view(), name='subscription-cancel'),
     path('retry-payment/', views.RetryPaymentView.as_view(), name='subscription-retry'),

@@ -164,3 +164,20 @@ class BillingWorkerTests(TestCase):
             [first.subscriber_id, second.subscriber_id],
         )
         self.assertFalse(self.debits)
+
+    def test_worker_can_confirm_cancellation_without_provider_id(self):
+        sub = self.subscription(1)
+        Subscription.objects.filter(pk=sub.pk).update(
+            subscriber_id='', status='cancel_pending',
+            renewal_enabled=False, next_billing_at=None,
+        )
+        with patch('subscriptions.client.IdeamartClient.post',
+                   return_value={'statusCode': 'E1356'}) as post:
+            self.run_worker()
+
+        post.assert_called_once_with('/subscription/send', {
+            'version': '1.0', 'action': '0', 'subscriberId': f'tel:{sub.phone_number}',
+        })
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, 'cancelled')
+        self.assertFalse(sub.provider_registered)

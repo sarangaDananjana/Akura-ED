@@ -69,25 +69,25 @@ Only eligible renewals count toward a worker batch. Payments awaiting confirmati
 ## Authentication and charging behavior
 
 1. The app loads the server plan and shows the exact recurring price. It requires consent before sending a code.
-2. Registration OTP uses `/subscription/otp/request`, stores the provider reference on the backend, then verifies through `/subscription/otp/verify`.
-3. When Ideamart accepts the PIN and reports `PENDING` or `CHARGE`, the app shows **Waiting for Ideamart**. After the confirmation SMS, **Check registration** calls `/subscription/getStatus` through the backend using the same verified challenge. When Ideamart reports `REGISTERED`, the backend binds the subscriber to the student account. A confirmed registration without the provider subscriber ID can sign in. Recover the provider link before charging.
+2. Django sends `/subscription/otp/request` and saves `referenceNo` on the OTP challenge linked to the phone subscription. Flutter receives the challenge ID. Django combines the stored reference with the PIN for `/subscription/otp/verify` and saves the returned subscriber ID.
+3. Django posts `/subscription/getStatus` with the stored subscriber ID. It records the carrier status and allows app entry for `REGISTERED` and `PENDING CHARGE`. If registration is still pending, **Check registration** retries the status check using the accepted challenge. `PENDING CHARGE` permits free learning. A confirmed payment grants paid access.
 4. A due charge uses `/caas/direct/debit` with a unique 32-character `externalTrxId`, `amount: "8.00"`, `currency: "LKR"`, and `paymentInstrument: "MobileAccount"`.
 5. Only `S1000` with the matching external transaction ID and an internal transaction ID grants paid access.
 6. Further sign-ins within the paid period do not debit again. The server worker handles future daily renewals.
 
 ### Returning phone sign-in
 
-Use **Already registered? Sign in** or follow the phone sign-in screen when the JWT session ends. The backend checks `/subscription/getStatus` before sending a five-minute Text.lk code through `/api/subscriptions/otp/login/request/`. It checks that registration is still current when the code is verified through `/api/subscriptions/otp/login/verify/`. A valid code issues new access and refresh tokens for the same linked account and preserves its paid period.
+Use **Already registered? Sign in** or follow the phone sign-in screen when the JWT session ends. Django checks `/subscription/getStatus` before sending a five-minute sign-in code via Ideamart `/sms/send`. It checks registration again after the code is verified. A valid code issues new access and refresh tokens for the same linked account and preserves its paid period. The app also checks current carrier status when it restores a saved session.
 
-Ideamart can return `E1351` for an already registered number. After checking registration, the app offers Text.lk sign-in. If the number has no linked Exam Podda account, SMS verification creates a student account with free access. Paid access requires a verified Ideamart subscriber link and a confirmed payment. Use **Get subscription help** to recover a missing link.
+Ideamart's registration OTP endpoint returns `E1351` for an already registered number. Django checks the status and uses Ideamart SMS sign-in. The SMS request uses the stored subscriber ID when present and the mobile number for older records with a missing ID. The provisioning must allow the recipient address format and outbound SMS. Use **Get subscription help** to recover the subscriber ID for billing.
 
-Set the server-only `TEXT_LK_API_KEY` and its approved `TEXT_LK_SENDER_ID`. Deploy the updated backend before distributing the updated Flutter app. On Compose, `docker compose up -d --build web billing callbacks` runs migrations at web startup. For a registration that remains pending, confirm webhook delivery in the portal and check the provider response code in the backend log. Share only the status code and registration status when troubleshooting.
+Deploy the updated backend before distributing the updated Flutter app. On Compose, `docker compose up -d --build web billing callbacks` runs migrations at web startup. For a registration that remains pending, confirm webhook delivery in the portal and check the provider response code in the backend log. Share only the status code and registration status when troubleshooting.
 
 Registration challenges expire locally after ten minutes and returning-user codes after five minutes. Both permit three attempts. The phone cooldown is one minute. Sinhala and English error messages are selected from the app's language header.
 
 ## Cancel, failed payments and uncertain outcomes
 
-Cancellation immediately stops app-managed renewal, calls `/subscription/send` with action `0`, and retains already paid access until its end time. If the network cancellation cannot be confirmed, the worker retries the cancellation while app-managed charges remain stopped. Signing out alone does not cancel a plan.
+Cancellation immediately stops app-managed renewal and calls `/subscription/send` with version `1.0`, action `0`, and the stored subscriber ID. Django records `UNREGISTERED` once Ideamart confirms it and retains any paid-through date. If the network cancellation cannot be confirmed, the worker retries while app-managed charges remain stopped. Signing out alone does not cancel a plan.
 
 A definitive failed debit can be retried after the configured delay, or through the student's explicit retry action after the one-minute cooldown. A timeout, mismatched confirmation or interrupted worker creates an **unknown** transaction. Unknown transactions are never automatically sent again: CaaS may have completed the original debit.
 

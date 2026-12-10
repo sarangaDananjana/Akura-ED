@@ -99,7 +99,7 @@ The backend wrapper also sets the privacy, terms, and support links to the local
 
 ## 3. Sign in and test
 
-For the student sign-in UI, run the Flutter preview with `--dart-define=APP_PREVIEW=true --dart-define=PREVIEW_SCREEN=login` and enter `000000`. Use the Django subscription tests below to exercise the paired API with mocked Ideamart and Text.lk responses.
+For the student sign-in UI, run the Flutter preview with `--dart-define=APP_PREVIEW=true --dart-define=PREVIEW_SCREEN=login` and enter `000000`. Use the Django subscription tests below to exercise the paired API with mocked Ideamart responses.
 
 | Use | Username | Initial password |
 | --- | --- | --- |
@@ -158,7 +158,7 @@ available, import a separate test copy and copy its uploaded media into local st
 * **App cannot reach the backend:** check the PC's public API address first, then
   `http://10.0.2.2:8000/api/subscriptions/plan/` in the emulator browser. Rebuild with
   the local wrapper so the API address and debug HTTP permission are applied.
-* **Phone OTP is unavailable on the local backend:** run the standalone app preview or point a test build at a provisioned backend with Ideamart and Text.lk configured.
+* **Phone OTP is unavailable on the local backend:** run the standalone app preview or point a test build at a provisioned backend with Ideamart configured.
 * **Emulator has too little storage:** select `Pixel_10_Pro_Exam_Podda`; the original
   `Pixel_10_Pro` profile previously ran out of storage.
 * **Missing Flutter packages:** run the app's existing

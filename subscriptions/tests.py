@@ -1,5 +1,4 @@
 from datetime import timedelta
-import os
 from unittest.mock import Mock, patch
 import requests
 from django.contrib.auth import get_user_model
@@ -65,6 +64,11 @@ class SubscriptionFlowTests(TestCase):
     def test_code_request_does_not_charge_or_create_student(self):
         response = self.otp_request()
         self.assertEqual(response.status_code, 200)
+        challenge = OtpChallenge.objects.get(pk=response.data['challenge_id'])
+        self.assertEqual(challenge.provider_reference, 'provider-reference')
+        self.assertEqual(challenge.subscription.phone_number, '94771234567')
+        self.assertNotIn('referenceNo', response.data)
+        self.assertNotIn('provider_reference', response.data)
         self.assertFalse(self.debit_calls())
         self.assertIsNone(Subscription.objects.get(phone_number='94771234567').user_id)
         self.assertEqual(get_user_model().objects.count(), 1)
@@ -73,7 +77,16 @@ class SubscriptionFlowTests(TestCase):
         challenge = self.otp_request().data['challenge_id']
         response = self.verify(challenge)
         self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(self.calls[1][0].endswith('/subscription/otp/verify'))
+        self.assertEqual(self.calls[1][1]['referenceNo'], 'provider-reference')
+        self.assertEqual(self.calls[1][1]['otp'], '123456')
+        self.assertTrue(self.calls[2][0].endswith('/subscription/getStatus'))
+        self.assertEqual(self.calls[2][1]['subscriberId'], 'tel:masked-test-subscriber')
         self.assertTrue(response.data['subscription']['has_access'])
+        sub = Subscription.objects.get(user_id=response.data['user']['id'])
+        self.assertTrue(sub.provider_registered)
+        self.assertEqual(sub.provider_subscription_status, 'REGISTERED')
+        self.assertEqual(sub.subscriber_id, 'tel:masked-test-subscriber')
         self.assertEqual(self.debit_calls()[0]['amount'], '8.00')
         self.assertEqual(self.debit_calls()[0]['currency'], 'LKR')
         self.assertEqual(self.debit_calls()[0]['paymentInstrument'], 'MobileAccount')
@@ -92,7 +105,7 @@ class SubscriptionFlowTests(TestCase):
         self.assertEqual(response.status_code, 409, response.data)
         self.assertEqual(response.data['code'], 'registration_pending')
         self.assertNotIn('access', response.data)
-        provider.assert_called_once()
+        self.assertEqual(provider.call_count, 2)
         sub = Subscription.objects.get()
         self.assertEqual(sub.subscriber_id, pending['subscriberId'])
         self.assertFalse(sub.provider_registered)
@@ -120,31 +133,33 @@ class SubscriptionFlowTests(TestCase):
         self.assertEqual(self.verify(challenge).status_code, 400)
         self.assertEqual(len(self.debit_calls()), 1)
 
-    def test_pending_registration_without_subscriber_id_can_confirm_without_debit(self):
+    def test_pending_charge_can_enter_the_app_without_debit(self):
         challenge = self.otp_request().data['challenge_id']
-        with patch('subscriptions.client.IdeamartClient.post', return_value={
-            'statusCode': 'S1000', 'subscriptionStatus': 'PENDING CHARGE',
-        }):
-            self.assertEqual(self.verify(challenge).status_code, 409)
-        response = self.verify(challenge)
+        with patch('subscriptions.client.IdeamartClient.get_status',
+                   return_value={'subscriptionStatus': 'PENDING CHARGE'}) as status:
+            response = self.verify(challenge)
         self.assertEqual(response.status_code, 200, response.data)
         state = response.data['subscription']
-        self.assertTrue(state['provider_registered'])
-        self.assertTrue(state['provider_link_required'])
-        self.assertFalse(state['renewal_enabled'])
+        self.assertTrue(response.data['access'])
+        self.assertFalse(state['provider_registered'])
+        self.assertEqual(state['provider_subscription_status'], 'PENDING CHARGE')
+        self.assertIsNone(state['next_billing_at'])
         self.assertFalse(state['has_access'])
         self.assertFalse(Charge.objects.exists())
-        self.assertTrue(self.calls[-1][0].endswith('/getStatus'))
-        self.assertEqual(self.calls[-1][1]['subscriberId'], 'tel:94771234567')
+        status.assert_called_once_with('tel:masked-test-subscriber')
+        self.assertEqual(Subscription.objects.get().provider_subscription_status, 'PENDING CHARGE')
 
-    def test_success_without_subscription_status_still_requires_carrier_confirmation(self):
+    def test_successful_pin_is_saved_if_carrier_status_lookup_fails(self):
         challenge = self.otp_request().data['challenge_id']
-        with patch('subscriptions.client.IdeamartClient.post', return_value={
-            'statusCode': 'S1000', 'subscriberId': 'tel:masked-test-subscriber',
-        }):
-            self.assertEqual(self.verify(challenge).data['code'], 'registration_pending')
+        with patch('subscriptions.client.IdeamartClient.get_status',
+                   side_effect=ProviderError('transport_error', uncertain=True)):
+            response = self.verify(challenge)
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn('access', response.data)
         self.assertFalse(Charge.objects.exists())
-        self.assertEqual(self.verify(challenge).status_code, 200)
+        with patch('subscriptions.client.IdeamartClient.verify_otp') as verify:
+            self.assertEqual(self.verify(challenge).status_code, 200)
+        verify.assert_not_called()
 
     def test_registered_pin_without_subscriber_id_cannot_start_billing(self):
         challenge = self.otp_request().data['challenge_id']
@@ -248,33 +263,34 @@ class SubscriptionFlowTests(TestCase):
         self.assertEqual(self.verify(challenge).status_code, 400)
         self.assertEqual(len(self.debit_calls()), 1)
 
-    def test_returning_subscriber_uses_hashed_sms_code_and_no_duplicate_charge(self):
+    def test_returning_subscriber_gets_an_ideamart_sms_without_new_billing_consent(self):
         sub = self.registered(paid=False)
-        with patch('subscriptions.services.generate_otp_code', return_value='123456'), \
-             patch('subscriptions.services.send_text_login_sms', return_value=True) as sms:
+        with patch('subscriptions.services.secrets.randbelow', return_value=123456):
             response = self.otp_request()
-        sms.assert_called_once_with(sub.phone_number, '123456')
-        challenge = OtpChallenge.objects.get(pk=response.data['challenge_id'])
-        self.assertEqual(challenge.mode, 'text_login')
+        self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data['purpose'], 'login')
+        challenge = OtpChallenge.objects.get(pk=response.data['challenge_id'])
+        self.assertEqual(challenge.mode, OtpChallenge.Mode.LOGIN)
         self.assertNotEqual(challenge.otp_digest, '123456')
         result = self.verify(challenge.pk)
-        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.status_code, 200, result.data)
         self.assertEqual(result.data['user']['id'], self.user.pk)
-        self.assertEqual([url.rsplit('/', 1)[-1] for url, _ in self.calls], ['getStatus', 'getStatus'])
+        self.assertEqual([url.rsplit('/', 1)[-1] for url, _ in self.calls], ['getStatus', 'send', 'getStatus'])
+        self.assertEqual(self.calls[1][1]['destinationAddresses'], [sub.subscriber_id])
+        self.assertIn('123456', self.calls[1][1]['message'])
         self.assertFalse(Charge.objects.exists())
 
-    def test_already_registered_unlinked_number_can_sign_in_only_after_text_otp(self):
+    def test_already_registered_unlinked_number_requires_an_ideamart_sms_pin(self):
         with patch('subscriptions.client.IdeamartClient.request_otp', side_effect=ProviderError('E1351')), \
-             patch('subscriptions.services.generate_otp_code', return_value='123456'), \
-             patch('subscriptions.services.send_text_login_sms', return_value=True) as sms:
+             patch('subscriptions.services.secrets.randbelow', return_value=123456):
             result = self.otp_request()
-        self.assertEqual(result.status_code, 200)
-        sms.assert_called_once_with('94771234567', '123456')
+        self.assertEqual(result.status_code, 200, result.data)
         self.assertNotIn('access', result.data)
         self.assertEqual(result.data['purpose'], 'login')
+        self.assertEqual(self.calls[-1][1]['destinationAddresses'], ['tel:94771234567'])
         self.assertIsNone(Subscription.objects.get().user_id)
         challenge = result.data['challenge_id']
+        self.assertEqual(self.verify(challenge, '111111').data['code'], 'invalid_otp')
         response = self.verify(challenge)
         self.assertEqual(response.status_code, 200, response.data)
         self.assertTrue(response.data['created_account'])
@@ -284,34 +300,42 @@ class SubscriptionFlowTests(TestCase):
         self.assertEqual(self.verify(challenge).status_code, 400)
         self.assertFalse(Charge.objects.exists())
 
-    def test_separate_login_reissues_jwts_for_confirmed_registration(self):
+    def test_separate_login_reissues_jwts_for_both_allowed_carrier_statuses(self):
         sub = self.registered()
-        with patch('subscriptions.services.generate_otp_code', return_value='123456'), \
-             patch('subscriptions.services.send_text_login_sms', return_value=True):
-            response = self.client.post('/api/subscriptions/otp/login/request/',
-                                        {'phone_number': sub.phone_number}, format='json')
-        self.assertEqual(response.status_code, 200, response.data)
-        payload = {'challenge_id': response.data['challenge_id'], 'otp': '123456'}
-        result = self.client.post('/api/subscriptions/otp/login/verify/', payload, format='json')
-        self.assertEqual(result.status_code, 200, result.data)
-        self.assertTrue(result.data['subscription']['has_access'])
-        self.assertTrue(result.data['refresh'])
-        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + result.data['access'])
-        self.assertEqual(self.client.get('/api/users/auth/me/').status_code, 200)
-        self.assertEqual([url.rsplit('/', 1)[-1] for url, _ in self.calls], ['getStatus', 'getStatus'])
-        self.assertTrue(all(data['subscriberId'] == sub.subscriber_id for _, data in self.calls))
+        for status in ('REGISTERED', 'PENDING CHARGE'):
+            with self.subTest(status=status), \
+                 patch('subscriptions.services.secrets.randbelow', return_value=123456), \
+                 patch('subscriptions.client.IdeamartClient.get_status',
+                       return_value={'subscriptionStatus': status}) as carrier:
+                Subscription.objects.filter(pk=sub.pk).update(last_otp_requested_at=None)
+                self.client.credentials()
+                response = self.request_phone_login()
+                self.assertEqual(response.status_code, 200, response.data)
+                result = self.client.post('/api/subscriptions/otp/login/verify/', {
+                    'challenge_id': response.data['challenge_id'], 'otp': '123456',
+                }, format='json')
+                self.assertEqual(result.status_code, 200, result.data)
+                self.assertTrue(result.data['subscription']['has_access'])
+                self.assertEqual(result.data['subscription']['provider_subscription_status'], status)
+                self.assertTrue(result.data['refresh'])
+                self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + result.data['access'])
+                self.assertEqual(self.client.get('/api/users/auth/me/').status_code, 200)
+                self.assertEqual(carrier.call_count, 2)
+                carrier.assert_called_with(sub.subscriber_id)
         self.assertFalse(Charge.objects.exists())
 
-    def test_text_login_does_not_send_sms_for_pending_unregistered_or_unavailable_carrier(self):
+    def test_sign_in_does_not_send_sms_for_ineligible_or_unknown_carrier_statuses(self):
         sub = self.registered()
-        cases = [({'subscriptionStatus': 'PENDING'}, 409, 'registration_pending'),
-                 ({'subscriptionStatus': 'INITIAL CHARGING PENDING'}, 409, 'registration_pending'),
-                 ({'subscriptionStatus': 'UNREGISTERED'}, 404, 'no_subscription'),
-                 ({}, 503, 'registration_check_unavailable')]
+        cases = [
+            ({'subscriptionStatus': 'PENDING'}, 409, 'registration_pending'),
+            ({'subscriptionStatus': 'INITIAL CHARGING PENDING'}, 409, 'registration_pending'),
+            ({'subscriptionStatus': 'UNREGISTERED'}, 404, 'no_subscription'),
+            ({}, 503, 'registration_check_unavailable'),
+        ]
         for result, status, code in cases:
             with self.subTest(code=code), \
                  patch('subscriptions.client.IdeamartClient.get_status', return_value=result) as carrier, \
-                 patch('subscriptions.services.send_text_login_sms') as sms:
+                 patch('subscriptions.client.IdeamartClient.send_login_otp') as sms:
                 Subscription.objects.filter(pk=sub.pk).update(last_otp_requested_at=None)
                 response = self.request_phone_login()
                 self.assertEqual(response.status_code, status, response.data)
@@ -320,10 +344,9 @@ class SubscriptionFlowTests(TestCase):
                 sms.assert_not_called()
         self.assertFalse(OtpChallenge.objects.exists())
 
-    def test_text_login_cannot_issue_tokens_after_carrier_unregisters(self):
-        self.registered()
-        with patch('subscriptions.services.generate_otp_code', return_value='123456'), \
-             patch('subscriptions.services.send_text_login_sms', return_value=True):
+    def test_sign_in_cannot_issue_tokens_after_carrier_unregisters(self):
+        sub = self.registered()
+        with patch('subscriptions.services.secrets.randbelow', return_value=123456):
             response = self.request_phone_login()
         challenge = response.data['challenge_id']
         with patch('subscriptions.client.IdeamartClient.get_status', side_effect=ProviderError('E1356')):
@@ -331,6 +354,9 @@ class SubscriptionFlowTests(TestCase):
         self.assertEqual(response.status_code, 404, response.data)
         self.assertNotIn('access', response.data)
         self.assertIsNone(OtpChallenge.objects.get(pk=challenge).verified_at)
+        sub.refresh_from_db()
+        self.assertEqual(sub.provider_subscription_status, 'UNREGISTERED')
+        self.assertFalse(sub.renewal_enabled)
 
     def test_separate_login_rejects_a_registration_otp_without_consuming_it(self):
         challenge = self.otp_request().data['challenge_id']
@@ -339,36 +365,31 @@ class SubscriptionFlowTests(TestCase):
         self.assertEqual(OtpChallenge.objects.get(pk=challenge).attempts, 0)
         self.assertFalse(self.debit_calls())
 
-    def test_textlk_request_uses_gamekade_protocol_and_checks_response_body(self):
-        sub = self.registered()
-        textlk_reply = Mock(status_code=200)
-        textlk_reply.json.return_value = {'status': 'error'}
-        with patch('subscriptions.client.IdeamartClient.get_status', return_value={'subscriptionStatus': 'REGISTERED'}), \
-             patch.dict(os.environ, {'TEXT_LK_API_KEY': 'test-text-key', 'TEXT_LK_SENDER_ID': 'One Mind'}), \
-             patch('users.utils.requests.post', return_value=textlk_reply) as post:
-            response = self.client.post('/api/subscriptions/otp/login/request/',
-                                        {'phone_number': sub.phone_number}, format='json')
-        self.assertEqual(response.status_code, 503)
-        args, kwargs = post.call_args
-        self.assertEqual(args[0], 'https://app.text.lk/api/v3/sms/send')
-        self.assertEqual(kwargs['headers']['Authorization'], 'Bearer test-text-key')
-        self.assertEqual(kwargs['json']['recipient'], sub.phone_number)
-        self.assertEqual(kwargs['json']['sender_id'], 'One Mind')
-        self.assertLessEqual(OtpChallenge.objects.get().expires_at, timezone.now())
-
-    def test_unlinked_registered_login_keeps_code_if_sms_response_is_lost(self):
-        with patch.dict(os.environ, {'TEXT_LK_API_KEY': 'test-text-key'}), \
-             patch('subscriptions.services.generate_otp_code', return_value='123456'), \
-             patch('subscriptions.services.IdeamartClient.get_status',
-                   return_value={'subscriptionStatus': 'REGISTERED'}) as provider, \
-             patch('users.utils.requests.post', side_effect=requests.ReadTimeout):
-            response = self.client.post('/api/subscriptions/otp/login/request/',
-                                        {'phone_number': '0771234567'}, format='json')
-        provider.assert_called_once_with('tel:94771234567')
-        self.assertEqual(response.status_code, 202)
+    def test_login_keeps_code_if_the_ideamart_sms_response_is_lost(self):
+        with patch('subscriptions.services.secrets.randbelow', return_value=123456), \
+             patch('subscriptions.client.IdeamartClient.send_login_otp',
+                   side_effect=ProviderError('transport_error', uncertain=True)) as sms:
+            response = self.request_phone_login()
+        sms.assert_called_once_with('tel:94771234567', '123456')
+        self.assertEqual(response.status_code, 202, response.data)
         self.assertTrue(response.data['delivery_pending'])
         self.assertEqual(self.verify(response.data['challenge_id']).status_code, 200)
         self.assertFalse(Charge.objects.exists())
+
+    def test_existing_session_checks_current_carrier_status_before_entry(self):
+        sub = self.registered()
+        self.client.force_authenticate(self.user)
+        for status, http_status in (('REGISTERED', 200), ('PENDING CHARGE', 200),
+                                    ('PENDING', 403), ('UNREGISTERED', 403)):
+            with self.subTest(status=status), patch('subscriptions.client.IdeamartClient.get_status',
+                                                   return_value={'subscriptionStatus': status}) as carrier:
+                response = self.client.post('/api/subscriptions/check-registration/')
+                self.assertEqual(response.status_code, http_status, response.data)
+                carrier.assert_called_once_with(sub.subscriber_id)
+                sub.refresh_from_db()
+                self.assertEqual(sub.provider_subscription_status, status)
+        self.assertFalse(sub.renewal_enabled)
+        self.assertFalse(self.debit_calls())
 
     def test_timed_out_debit_is_held_and_never_retried_blindly(self):
         original = self.provider
@@ -439,8 +460,57 @@ class SubscriptionFlowTests(TestCase):
         sub.refresh_from_db()
         self.assertFalse(sub.renewal_enabled)
         self.assertFalse(sub.provider_registered)
+        self.assertEqual(sub.provider_subscription_status, 'UNREGISTERED')
         self.assertEqual(sub.paid_through, previous)
         self.assertIsNone(sub.next_billing_at)
+        url, payload = self.calls[-1]
+        self.assertTrue(url.endswith('/subscription/send'))
+        self.assertEqual(payload['subscriberId'], sub.subscriber_id)
+        self.assertEqual(payload['version'], '1.0')
+        self.assertEqual(payload['action'], '0')
+
+    def test_pending_charge_can_unregister_through_the_same_endpoint(self):
+        sub = self.registered(paid=False)
+        sub.record_provider_status('PENDING CHARGE')
+        sub.save()
+        self.client.force_authenticate(self.user)
+
+        response = self.client.post('/api/subscriptions/cancel/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['provider_subscription_status'], 'UNREGISTERED')
+        self.assertEqual(self.calls[-1][1]['subscriberId'], sub.subscriber_id)
+        self.assertEqual(self.calls[-1][1]['action'], '0')
+        self.assertFalse(self.debit_calls())
+
+    def test_cancel_uses_verified_phone_without_provider_id(self):
+        Subscription.objects.create(
+            user=self.user, phone_number='94771234567', provider_registered=True,
+        )
+        self.client.force_authenticate(self.user)
+
+        response = self.client.post('/api/subscriptions/cancel/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['status'], 'cancelled')
+        self.assertFalse(response.data['provider_registered'])
+        url, payload = self.calls[-1]
+        self.assertTrue(url.endswith('/subscription/send'))
+        self.assertEqual(payload['action'], '0')
+        self.assertEqual(payload['subscriberId'], 'tel:94771234567')
+        self.assertFalse(self.debit_calls())
+
+    def test_cancel_checks_provider_status_when_missing_from_success_response(self):
+        sub = self.registered()
+        self.client.force_authenticate(self.user)
+        with patch('subscriptions.client.IdeamartClient.post', side_effect=[
+            {'statusCode': 'S1000'},
+            {'statusCode': 'S1000', 'subscriptionStatus': 'UNREGISTERED'},
+        ]) as post:
+            response = self.client.post('/api/subscriptions/cancel/')
+
+        self.assertEqual(response.data['status'], 'cancelled')
+        post.assert_called_with('/subscription/getStatus', {'subscriberId': sub.subscriber_id})
 
     def test_web_account_deletion_also_stops_daily_renewal(self):
         sub = self.registered()

@@ -6,10 +6,11 @@ import requests
 from django.conf import settings
 from rest_framework.exceptions import APIException
 from django.utils.translation import get_language
+from .models import PENDING_REGISTRATION_STATUSES
 
 
 logger = logging.getLogger(__name__)
-PENDING_REGISTRATION_STATUSES = ('PENDING', 'CHARGE', 'PENDING CHARGE', 'INITIAL CHARGING PENDING')
+NOT_REGISTERED_CODES = ('E1356', 'E1365')
 
 
 class BillingUnavailable(APIException):
@@ -104,7 +105,8 @@ class IdeamartClient:
             'applicationMetaData': {**metadata, 'appCode': app_code},
         })
         self.require_success(result)
-        if not result.get('referenceNo'):
+        reference = result.get('referenceNo')
+        if not isinstance(reference, str) or not reference.strip() or len(reference) > 255:
             raise ProviderError('invalid_response', uncertain=True)
         return result
 
@@ -149,9 +151,16 @@ class IdeamartClient:
         return response
 
     def unsubscribe(self, subscriber_id):
-        result = self.require_success(self.post('/subscription/send', {
-            'version': '1.0', 'action': '0', 'subscriberId': subscriber_id,
-        }))
+        try:
+            result = self.require_success(self.post('/subscription/send', {
+                'version': '1.0', 'action': '0', 'subscriberId': subscriber_id,
+            }))
+            if not result.get('subscriptionStatus'):
+                result = self.get_status(subscriber_id)
+        except ProviderError as error:
+            if error.code in NOT_REGISTERED_CODES:
+                return
+            raise
         if result.get('subscriptionStatus') != 'UNREGISTERED':
             raise ProviderError('cancel_pending', uncertain=True)
         return result
