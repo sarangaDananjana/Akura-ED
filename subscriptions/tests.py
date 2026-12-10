@@ -73,6 +73,45 @@ class SubscriptionFlowTests(TestCase):
         self.assertIsNone(Subscription.objects.get(phone_number='94771234567').user_id)
         self.assertEqual(get_user_model().objects.count(), 1)
 
+    def test_phone_entry_verifies_registration_without_activating_billing(self):
+        response = self.client.post('/api/subscriptions/otp/entry/request/', {
+            'phone_number': '0771234567',
+            'consent': True,
+            'plan_version': 'daily-lkr-8.00-v1',
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['purpose'], 'login')
+        self.assertNotIn('amount', response.data)
+        challenge = OtpChallenge.objects.get(pk=response.data['challenge_id'])
+        self.assertEqual(challenge.provider_reference, 'provider-reference')
+        self.assertEqual(challenge.consent_version, '')
+
+        result = self.verify(challenge.pk)
+
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertTrue(result.data['access'])
+        self.assertEqual(result.data['subscription']['provider_subscription_status'], 'REGISTERED')
+        self.assertFalse(result.data['subscription']['has_access'])
+        self.assertFalse(result.data['subscription']['renewal_enabled'])
+        sub = Subscription.objects.get(pk=challenge.subscription_id)
+        self.assertIsNone(sub.consented_at)
+        self.assertIsNone(sub.next_billing_at)
+        self.assertIsNone(charge_if_due(sub.pk))
+        self.assertFalse(self.debit_calls())
+
+        # A separate, authenticated activation still needs consent and a fresh PIN.
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + result.data['access'])
+        Subscription.objects.filter(pk=sub.pk).update(last_otp_requested_at=None)
+        with patch('subscriptions.services.secrets.randbelow', return_value=123456):
+            activation = self.otp_request()
+        self.assertEqual(activation.status_code, 200, activation.data)
+        self.assertEqual(activation.data['purpose'], 'subscribe')
+        self.assertFalse(self.debit_calls())
+        paid = self.verify(activation.data['challenge_id'])
+        self.assertEqual(paid.status_code, 200, paid.data)
+        self.assertTrue(paid.data['subscription']['has_access'])
+        self.assertEqual(len(self.debit_calls()), 1)
+
     def test_verified_registration_charges_eight_and_issues_valid_session(self):
         challenge = self.otp_request().data['challenge_id']
         response = self.verify(challenge)

@@ -16,9 +16,9 @@ from users.serializers import CustomTokenObtainPairSerializer, UserSerializer
 from .client import current_plan, is_placeholder
 from .models import Subscription, Charge, ProviderNotification, PENDING_REGISTRATION_STATUSES, SIGN_IN_STATUSES
 from .permissions import has_learning_access
-from .serializers import OtpRequestSerializer, OtpVerifySerializer, PhoneLoginRequestSerializer
+from .serializers import OtpRequestSerializer, OtpVerifySerializer, PhoneEntryRequestSerializer, PhoneLoginRequestSerializer
 from .services import (
-    request_otp, request_phone_login, verify_otp, charge_if_due, cancel_subscription,
+    request_otp, request_phone_entry, request_phone_login, verify_otp, charge_if_due, cancel_subscription,
     has_current_renewal, refresh_registration, FlowError, RegistrationPending,
 )
 
@@ -106,6 +106,20 @@ class PhoneLoginRequestView(APIView):
         serializer = PhoneLoginRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         return otp_response(request_phone_login(serializer.validated_data['phone_number']))
+
+
+class PhoneEntryRequestView(APIView):
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'subscription_otp'
+
+    def post(self, request):
+        serializer = PhoneEntryRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        metadata = {key: data[key] for key in ('client', 'device', 'os')}
+        return otp_response(request_phone_entry(data['phone_number'], metadata))
 
 
 class OtpVerifyView(APIView):

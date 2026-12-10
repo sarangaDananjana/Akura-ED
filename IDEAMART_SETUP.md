@@ -68,7 +68,7 @@ Only eligible renewals count toward a worker batch. Payments awaiting confirmati
 
 ## Authentication and charging behavior
 
-1. The app loads the server plan and shows the exact recurring price. It requires consent before sending a code.
+1. The app uses `/api/subscriptions/otp/entry/request/` for phone entry. The challenge verifies carrier registration and grants free learning access. It carries no billing consent and initiates no debit. Learners can later open Podda +, review the daily price, and confirm a separate activation code.
 2. Django sends `/subscription/otp/request` and saves `referenceNo` on the OTP challenge linked to the phone subscription. Flutter receives the challenge ID. Django combines the stored reference with the PIN for `/subscription/otp/verify` and saves the returned subscriber ID.
 3. Django posts `/subscription/getStatus` with the stored subscriber ID. It records the carrier status and allows app entry for `REGISTERED` and `PENDING CHARGE`. If registration is still pending, **Check registration** retries the status check using the accepted challenge. `PENDING CHARGE` permits free learning. A confirmed payment grants paid access.
 4. A due charge uses `/caas/direct/debit` with a unique 32-character `externalTrxId`, `amount: "8.00"`, `currency: "LKR"`, and `paymentInstrument: "MobileAccount"`.
@@ -77,7 +77,7 @@ Only eligible renewals count toward a worker batch. Payments awaiting confirmati
 
 ### Returning phone sign-in
 
-Use **Already registered? Sign in** or follow the phone sign-in screen when the JWT session ends. Django checks `/subscription/getStatus` before sending a five-minute sign-in code via Ideamart `/sms/send`. It checks registration again after the code is verified. A valid code issues new access and refresh tokens for the same linked account and preserves its paid period. The app also checks current carrier status when it restores a saved session.
+Use the same phone entry screen to return to a linked account. Django checks `/subscription/getStatus` before sending a five-minute sign-in code via Ideamart `/sms/send`. It checks registration again after the code is verified. A valid code issues new access and refresh tokens for the same linked account and preserves its paid period. The app also checks current carrier status when it restores a saved session.
 
 Ideamart's registration OTP endpoint returns `E1351` for an already registered number. Django checks the status and uses Ideamart SMS sign-in. The SMS request uses the stored subscriber ID when present and the mobile number for older records with a missing ID. The provisioning must allow the recipient address format and outbound SMS. Use **Get subscription help** to recover the subscriber ID for billing.
 

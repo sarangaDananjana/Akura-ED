@@ -77,6 +77,11 @@ def request_phone_login(phone):
     return _request_code(sub, None)
 
 
+def request_phone_entry(phone, metadata):
+    sub = _reserve_otp_request(normalize_phone(phone))
+    return _request_code(sub, None, metadata=metadata)
+
+
 def _request_code(sub, linked_user, *, plan=None, metadata=None):
     client = IdeamartClient()
     client.ensure_configured()
@@ -87,14 +92,14 @@ def _request_code(sub, linked_user, *, plan=None, metadata=None):
         expires_at=timezone.now() + timedelta(seconds=settings.IDEAMART_OTP_TTL_SECONDS),
     )
     registration = None
-    if plan is None or sub.user_id or sub.has_carrier_subscription or sub.subscriber_id:
+    if metadata is None or sub.user_id or sub.has_carrier_subscription or sub.subscriber_id:
         registration = get_registration_status(sub)
 
     try:
         if registration not in SIGN_IN_STATUSES:
             if registration in PENDING_REGISTRATION_STATUSES:
                 raise RegistrationPending()
-            if plan is None:
+            if metadata is None:
                 raise _no_subscription()
             try:
                 response = client.request_otp(sub.phone_number, challenge.id.hex, metadata)
