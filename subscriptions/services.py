@@ -25,7 +25,7 @@ class FlowError(APIException):
 
 class RegistrationPending(FlowError):
     def __init__(self):
-        super().__init__('Ideamart is still confirming your registration. Try again after the confirmation SMS arrives.',
+        super().__init__('Ideamart is still confirming your registration. Try again shortly.',
                          'registration_pending', 409)
 
 

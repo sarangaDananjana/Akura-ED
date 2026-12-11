@@ -188,6 +188,28 @@ class SubscriptionFlowTests(TestCase):
         status.assert_called_once_with('tel:masked-test-subscriber')
         self.assertEqual(Subscription.objects.get().provider_subscription_status, 'PENDING CHARGE')
 
+    def test_initial_charging_pending_finishes_phone_entry_after_pin(self):
+        request = self.client.post('/api/subscriptions/otp/entry/request/',
+                                   {'phone_number': '0771234567'}, format='json')
+        self.assertEqual(request.status_code, 200)
+        status = 'INITIAL CHARGING PENDING'
+        subscriber = 'tel:initial-charge-test'
+        with patch('subscriptions.client.IdeamartClient.post', side_effect=[
+            {'statusCode': 'S1000', 'subscriptionStatus': status, 'subscriberId': subscriber},
+            {'statusCode': 'S1000', 'subscriptionStatus': status},
+        ]) as post:
+            result = self.verify(request.data['challenge_id'])
+
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertTrue(result.data['access'])
+        sub = Subscription.objects.get(user_id=result.data['user']['id'])
+        self.assertEqual(sub.provider_subscription_status, status)
+        self.assertFalse(sub.provider_registered)
+        self.assertFalse(sub.renewal_enabled)
+        self.assertFalse(Charge.objects.exists())
+        self.assertEqual(post.call_count, 2)
+        post.assert_called_with('/subscription/getStatus', {'subscriberId': subscriber})
+
     def test_successful_pin_is_saved_if_carrier_status_lookup_fails(self):
         challenge = self.otp_request().data['challenge_id']
         with patch('subscriptions.client.IdeamartClient.get_status',
