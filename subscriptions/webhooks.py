@@ -15,8 +15,8 @@ from rest_framework.parsers import JSONParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .client import PENDING_REGISTRATION_STATUSES, is_definitive_debit_failure, is_placeholder
-from .models import Charge, IdeamartEvent, Subscription
+from .client import is_definitive_debit_failure, is_placeholder
+from .models import Charge, IdeamartEvent, Subscription, normalize_provider_status
 from .services import complete_charge
 
 ACK = {'statusCode': 'S1000', 'statusDetail': 'Success'}
@@ -153,12 +153,12 @@ def _apply(event):
             # Existing billing worker retries provider cancellation independently.
         return 'processed', ''
 
-    status = string(data, 'status').upper()
+    status = normalize_provider_status(string(data, 'status').upper())
     occurred = event_time(string(data, 'timeStamp'))
     prior = event_time(sub.last_provider_timestamp)
     if occurred and ((prior and occurred < prior) or (sub.consented_at and occurred < sub.consented_at.replace(microsecond=0))):
         return 'ignored', 'Stale lifecycle notification.'
-    if status not in ('REGISTERED', 'UNREGISTERED', *PENDING_REGISTRATION_STATUSES):
+    if status is None:
         return 'ignored', 'Unknown lifecycle state retained for review.'
     # A lifecycle message never establishes payment or fresh billing consent.
     sub.record_provider_status(status)

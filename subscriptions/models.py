@@ -1,11 +1,20 @@
+import re
 import uuid
 from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
 
-SIGN_IN_STATUSES = ('REGISTERED', 'PENDING CHARGE')
-PENDING_REGISTRATION_STATUSES = ('PENDING', 'CHARGE', 'PENDING CHARGE', 'INITIAL CHARGING PENDING')
+def normalize_provider_status(value):
+    if isinstance(value, str):
+        status = ' '.join(value.split())
+        if re.fullmatch(r'[A-Z][A-Z0-9 _-]{0,31}', status):
+            return status
+    return None
+
+
+def allows_app_entry(status):
+    return bool(status and status not in ('PENDING', 'UNREGISTERED'))
 
 
 def transaction_id():
@@ -54,8 +63,12 @@ class Subscription(models.Model):
         return self.subscriber_id or f'tel:{self.phone_number}'
 
     @property
+    def carrier_status(self):
+        return self.provider_subscription_status or ('REGISTERED' if self.provider_registered else None)
+
+    @property
     def has_carrier_subscription(self):
-        return self.provider_registered or self.provider_subscription_status in PENDING_REGISTRATION_STATUSES
+        return bool(self.carrier_status and self.carrier_status != 'UNREGISTERED')
 
     def record_provider_status(self, status):
         self.provider_subscription_status = status

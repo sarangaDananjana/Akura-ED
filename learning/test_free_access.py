@@ -12,6 +12,8 @@ class FreeAccessTests(TestCase):
         self.user = get_user_model().objects.create_user(username='free-student')
         self.client = APIClient()
         self.client.force_authenticate(self.user)
+        self.sub = Subscription.objects.create(user=self.user, phone_number='94771234567',
+                                               provider_registered=True, provider_subscription_status='REGISTERED')
         course = Course.objects.create(title='Science')
         self.free = SubCourse.objects.create(course=course, title='Free lesson', is_free=True)
         self.paid = SubCourse.objects.create(course=course, title='Paid lesson', is_free=False)
@@ -47,8 +49,10 @@ class FreeAccessTests(TestCase):
         self.assertEqual(review(self.paid, 'paid_batch_1234').status_code, 403)
 
     def test_payment_unlocks_both_and_expiry_hides_paid_again(self):
-        sub = Subscription.objects.create(user=self.user, phone_number='94771234567', provider_registered=True,
-            paid_through=timezone.now() + timedelta(hours=12), renewal_enabled=True)
+        sub = self.sub
+        sub.paid_through = timezone.now() + timedelta(hours=12)
+        sub.renewal_enabled = True
+        sub.save()
         self.assertEqual(len(self.client.get('/api/learning/subcourses/').data), 2)
         sub.paid_through = timezone.now() - timedelta(seconds=1)
         sub.save()
@@ -56,10 +60,39 @@ class FreeAccessTests(TestCase):
         self.assertEqual([row['id'] for row in self.client.get('/api/learning/subcourses/').data], [self.free.pk])
 
     def test_registered_insufficient_balance_is_reported_without_granting_access(self):
-        sub = Subscription.objects.create(user=self.user, phone_number='94771234567', provider_registered=True, renewal_enabled=True)
+        sub = self.sub
+        sub.renewal_enabled = True
+        sub.save()
         Charge.objects.create(subscription=sub, amount='6.00', period_start=timezone.now(), status='failed', provider_status_code='E1378')
         self.user.refresh_from_db()
         response = self.client.get('/api/subscriptions/me/')
         self.assertTrue(response.data['provider_registered'])
         self.assertFalse(response.data['has_access'])
         self.assertEqual(response.data['payment_issue'], 'insufficient_balance')
+
+    def test_nonregistered_student_can_browse_but_cannot_download_or_study_even_if_paid(self):
+        self.sub.paid_through = timezone.now() + timedelta(hours=12)
+        question = self.free.mcqs.first()
+        for status in ('TEMPORARY BLOCKED', 'PENDING CHARGE', 'UNREGISTERED', 'PENDING'):
+            with self.subTest(status=status):
+                self.sub.record_provider_status(status)
+                self.sub.save()
+                self.user.refresh_from_db()
+                self.assertEqual(len(self.client.get('/api/learning/subcourses/').data), 2)
+                for route in ('flashcards', 'mcqs'):
+                    self.assertEqual(self.client.get(f'/api/learning/{route}/').data, [])
+                attempts = (
+                    ('quiz/start', {'quizId': f'subcourse_{self.free.pk}'}),
+                    ('quiz/submit', {
+                        'sessionId': 'offline_registration_test',
+                        'subcourseId': self.free.pk,
+                        'answers': [{'questionId': question.pk, 'selectedOptionId': question.options.first().pk}],
+                    }),
+                    ('flashcards/sync', {
+                        'reviews': [{'flashcardId': self.free.flashcards.first().pk, 'status': 'easy'}],
+                    }),
+                )
+                for route, payload in attempts:
+                    response = self.client.post(f'/api/learning/api/{route}', payload, format='json')
+                    self.assertEqual(response.status_code, 403)
+                    self.assertEqual(response.data['code'], 'study_registration_required')

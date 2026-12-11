@@ -10,14 +10,22 @@ from django.utils import timezone
 from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from subscriptions.permissions import has_learning_access, has_subcourse_access
+from subscriptions.permissions import has_learning_access, has_study_registration, has_subcourse_access
 from subscriptions.services import FlowError
 from .models import SubCourse, MCQQuestion, MCQOption, Flashcard, StudySession, DailyLearningCredit, FlashcardReview, FlashcardReviewBatch
 from .models import LearningGarden
 from .reward_rules import available_content, study_streak, STREAK_UNLOCK_DAYS, BASE_QUESTION_LIMIT, BONUS_CONTENT_LIMIT
 
 
+def require_study_registration(user):
+    if not has_study_registration(user):
+        raise FlowError('Flashcards and quizzes require a registered mobile number.',
+                        'study_registration_required', 403)
+
+
 def active_subcourse(subcourse_id, user=None):
+    if user is not None:
+        require_study_registration(user)
     try:
         subcourse = SubCourse.objects.get(pk=int(subcourse_id), is_active=True, course__is_active=True)
         if user is not None and not has_subcourse_access(user, subcourse):
@@ -173,6 +181,7 @@ class FlashcardSyncView(APIView):
         return Response([{'flashcardId': str(item.flashcard_id), 'status': item.status} for item in reviews])
 
     def post(self, request):
+        require_study_registration(request.user)
         reviews = request.data.get('reviews', [])
         if not isinstance(reviews, list) or not 1 <= len(reviews) <= 500:
             raise FlowError('Submit between 1 and 500 card reviews.', 'invalid_reviews')

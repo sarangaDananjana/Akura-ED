@@ -3,7 +3,7 @@ from datetime import timedelta
 from django.utils import timezone
 
 from .models import DailyLearningCredit
-from subscriptions.permissions import has_learning_access
+from subscriptions.permissions import has_learning_access, has_study_registration
 
 
 STREAK_UNLOCK_DAYS = 3
@@ -23,6 +23,8 @@ def study_streak(user):
 
 
 def available_content(queryset, user):
+    if not has_study_registration(user):
+        return queryset.none()
     if not has_learning_access(user):
         queryset = queryset.filter(subcourse__is_free=True)
     if study_streak(user) < STREAK_UNLOCK_DAYS:

@@ -137,7 +137,7 @@ class SubscriptionFlowTests(TestCase):
     def test_accepted_pin_waits_for_registration_and_rechecks_without_another_otp(self):
         challenge = self.otp_request().data['challenge_id']
         OtpChallenge.objects.filter(pk=challenge).update(attempts=2)
-        pending = {'statusCode': 'S1000', 'subscriptionStatus': 'INITIAL CHARGING PENDING',
+        pending = {'statusCode': 'S1000', 'subscriptionStatus': 'PENDING',
                    'subscriberId': 'tel:masked-test-subscriber'}
         with patch('subscriptions.client.IdeamartClient.post', return_value=pending) as provider:
             response = self.verify(challenge)
@@ -157,7 +157,7 @@ class SubscriptionFlowTests(TestCase):
 
         with patch('subscriptions.client.IdeamartClient.verify_otp') as resend, \
              patch('subscriptions.client.IdeamartClient.get_status', side_effect=[
-                 {'subscriptionStatus': 'INITIAL CHARGING PENDING'}, {'subscriptionStatus': 'REGISTERED'},
+                 {'subscriptionStatus': 'PENDING'}, {'subscriptionStatus': 'REGISTERED'},
              ]) as status:
             self.assertEqual(self.verify(challenge, '123457').status_code, 429)
             self.assertEqual(self.verify(challenge).status_code, 409)
@@ -339,9 +339,9 @@ class SubscriptionFlowTests(TestCase):
         self.assertEqual(self.verify(challenge).status_code, 400)
         self.assertFalse(Charge.objects.exists())
 
-    def test_separate_login_reissues_jwts_for_both_allowed_carrier_statuses(self):
+    def test_separate_login_reissues_jwts_for_allowed_carrier_statuses(self):
         sub = self.registered()
-        for status in ('REGISTERED', 'PENDING CHARGE'):
+        for status in ('REGISTERED', 'PENDING CHARGE', 'TEMPORARY BLOCKED', 'INITIAL CHARGING PENDING'):
             with self.subTest(status=status), \
                  patch('subscriptions.services.secrets.randbelow', return_value=123456), \
                  patch('subscriptions.client.IdeamartClient.get_status',
@@ -367,7 +367,6 @@ class SubscriptionFlowTests(TestCase):
         sub = self.registered()
         cases = [
             ({'subscriptionStatus': 'PENDING'}, 409, 'registration_pending'),
-            ({'subscriptionStatus': 'INITIAL CHARGING PENDING'}, 409, 'registration_pending'),
             ({'subscriptionStatus': 'UNREGISTERED'}, 404, 'no_subscription'),
             ({}, 503, 'registration_check_unavailable'),
         ]
@@ -419,6 +418,7 @@ class SubscriptionFlowTests(TestCase):
         sub = self.registered()
         self.client.force_authenticate(self.user)
         for status, http_status in (('REGISTERED', 200), ('PENDING CHARGE', 200),
+                                    ('TEMPORARY BLOCKED', 200), ('CHARGE', 200),
                                     ('PENDING', 403), ('UNREGISTERED', 403)):
             with self.subTest(status=status), patch('subscriptions.client.IdeamartClient.get_status',
                                                    return_value={'subscriptionStatus': status}) as carrier:
@@ -429,6 +429,18 @@ class SubscriptionFlowTests(TestCase):
                 self.assertEqual(sub.provider_subscription_status, status)
         self.assertFalse(sub.renewal_enabled)
         self.assertFalse(self.debit_calls())
+
+    def test_temporary_provider_failure_keeps_existing_verified_session(self):
+        sub = self.registered(paid=False)
+        sub.record_provider_status('TEMPORARY BLOCKED')
+        sub.save()
+        self.client.force_authenticate(self.user)
+
+        with patch('subscriptions.client.IdeamartClient.get_status',
+                   side_effect=ProviderError('transport_error', uncertain=True)):
+            response = self.client.post('/api/subscriptions/check-registration/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['provider_subscription_status'], 'TEMPORARY BLOCKED')
 
     def test_timed_out_debit_is_held_and_never_retried_blindly(self):
         original = self.provider

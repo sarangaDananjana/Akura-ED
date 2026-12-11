@@ -6,7 +6,7 @@ import requests
 from django.conf import settings
 from rest_framework.exceptions import APIException
 from django.utils.translation import get_language
-from .models import PENDING_REGISTRATION_STATUSES
+from .models import normalize_provider_status
 
 
 logger = logging.getLogger(__name__)
@@ -125,15 +125,17 @@ class IdeamartClient:
                                safe_code, type(cause).__name__ if cause else 'provider_response')
             raise
 
-        status = result.get('subscriptionStatus')
+        raw_status = result.get('subscriptionStatus')
+        status = normalize_provider_status(raw_status)
         subscriber = result.get('subscriberId')
         valid_subscriber = (isinstance(subscriber, str) and subscriber.startswith('tel:')
                             and 4 < len(subscriber) <= 255 and not any(c.isspace() for c in subscriber))
-        if status in ('REGISTERED', *PENDING_REGISTRATION_STATUSES) and (valid_subscriber or subscriber in (None, '')):
+        if status and status != 'UNREGISTERED' and (valid_subscriber or subscriber in (None, '')):
             return result
-        if status in (None, '') and valid_subscriber:
+        if raw_status in (None, '') and valid_subscriber:
             return result
-        safe_status = status if status in ('REGISTERED', 'UNREGISTERED', *PENDING_REGISTRATION_STATUSES) else 'missing_or_other'
+        safe_status = status if status in ('REGISTERED', 'UNREGISTERED', 'PENDING',
+                                           'PENDING CHARGE', 'TEMPORARY BLOCKED') else 'missing_or_other'
         logger.warning('Ideamart OTP verification returned S1000: subscription_status=%s valid_subscriber=%s',
                        safe_status, valid_subscriber)
         raise ProviderError('invalid_response', uncertain=True)

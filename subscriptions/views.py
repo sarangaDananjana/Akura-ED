@@ -13,8 +13,8 @@ from rest_framework.response import Response
 from backend.throttles import TrustedScopedRateThrottle as ScopedRateThrottle
 from rest_framework.views import APIView
 from users.serializers import CustomTokenObtainPairSerializer, UserSerializer
-from .client import current_plan, is_placeholder
-from .models import Subscription, Charge, ProviderNotification, PENDING_REGISTRATION_STATUSES, SIGN_IN_STATUSES
+from .client import BillingUnavailable, current_plan, is_placeholder
+from .models import Subscription, Charge, ProviderNotification, normalize_provider_status, allows_app_entry
 from .permissions import has_learning_access
 from .serializers import OtpRequestSerializer, OtpVerifySerializer, PhoneEntryRequestSerializer, PhoneLoginRequestSerializer
 from .services import (
@@ -35,7 +35,7 @@ def subscription_snapshot(user):
         'has_access': has_learning_access(user),
         'access_exempt': bool(user.is_staff or user.role in ('teacher', 'admin')),
         'provider_registered': sub.provider_registered if sub else False,
-        'provider_subscription_status': (sub.provider_subscription_status or None) if sub else None,
+        'provider_subscription_status': sub.carrier_status if sub else None,
         'provider_link_required': bool(sub and sub.has_carrier_subscription and not sub.subscriber_id),
         'renewal_enabled': renewing,
         'paid_through': sub.paid_through if sub else None,
@@ -161,11 +161,17 @@ class CheckRegistrationView(APIView):
             sub = Subscription.objects.filter(user=user).first()
             if sub is None:
                 raise FlowError('Register your mobile number to enter the app.', 'no_subscription', 403)
-            sub = refresh_registration(sub.pk)
-            if sub.provider_subscription_status == 'UNREGISTERED':
+            try:
+                sub = refresh_registration(sub.pk)
+            except (BillingUnavailable, FlowError) as error:
+                if error.status_code != 503:
+                    raise
+                # A failed refresh does not invalidate an already verified session.
+                sub.refresh_from_db()
+            if sub.carrier_status == 'PENDING':
+                raise FlowError('Verify your mobile number to enter the app.', 'registration_pending', 403)
+            if not allows_app_entry(sub.carrier_status):
                 raise FlowError('Register your mobile number to enter the app.', 'no_subscription', 403)
-            if sub.provider_subscription_status not in SIGN_IN_STATUSES:
-                raise FlowError('Ideamart is still confirming your registration.', 'registration_pending', 403)
             user.refresh_from_db()
         return Response(subscription_snapshot(user))
 
@@ -230,10 +236,10 @@ class ProviderNotificationView(APIView):
         data = request.data
         if not isinstance(data, dict) or data.get('applicationId') != settings.IDEAMART_APP_ID:
             return Response({'detail': 'Invalid application.'}, status=403)
-        provider_status = data.get('status')
+        provider_status = normalize_provider_status(data.get('status'))
         subscriber_id = str(data.get('subscriberId', ''))
         timestamp = str(data.get('timeStamp', ''))
-        if provider_status not in ('REGISTERED', 'UNREGISTERED', *PENDING_REGISTRATION_STATUSES) or not subscriber_id.startswith('tel:'):
+        if provider_status is None or not subscriber_id.startswith('tel:'):
             return Response({'detail': 'Invalid subscription notification.'}, status=400)
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         with transaction.atomic():

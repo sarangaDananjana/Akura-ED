@@ -13,7 +13,7 @@ from .client import (
     IdeamartClient, ProviderError, BillingUnavailable, current_plan,
     is_definitive_debit_failure, NOT_REGISTERED_CODES,
 )
-from .models import Subscription, OtpChallenge, Charge, PENDING_REGISTRATION_STATUSES, SIGN_IN_STATUSES
+from .models import Subscription, OtpChallenge, Charge, normalize_provider_status, allows_app_entry
 from .messages import local_message
 
 
@@ -96,10 +96,10 @@ def _request_code(sub, linked_user, *, plan=None, metadata=None):
         registration = get_registration_status(sub)
 
     try:
-        if registration not in SIGN_IN_STATUSES:
-            if registration in PENDING_REGISTRATION_STATUSES:
-                raise RegistrationPending()
+        if not allows_app_entry(registration):
             if metadata is None:
+                if registration == 'PENDING':
+                    raise RegistrationPending()
                 raise _no_subscription()
             try:
                 response = client.request_otp(sub.phone_number, challenge.id.hex, metadata)
@@ -107,7 +107,7 @@ def _request_code(sub, linked_user, *, plan=None, metadata=None):
                 if error.code != 'E1351':
                     raise
                 registration = get_registration_status(sub)
-                if registration not in SIGN_IN_STATUSES:
+                if not allows_app_entry(registration):
                     raise RegistrationPending() from error
             else:
                 # The reference belongs to this phone's challenge, even before a user exists.
@@ -143,8 +143,8 @@ def get_registration_status(sub):
             return 'UNREGISTERED'
         raise FlowError('Could not check your Ideamart registration. Try again later.',
                         'registration_check_unavailable', 503) from error
-    status = result.get('subscriptionStatus')
-    if status not in ('REGISTERED', 'UNREGISTERED', *PENDING_REGISTRATION_STATUSES):
+    status = normalize_provider_status(result.get('subscriptionStatus'))
+    if status is None:
         raise FlowError('Could not check your Ideamart registration. Try again later.',
                         'registration_check_unavailable', 503)
     return status
@@ -256,7 +256,7 @@ def verify_otp(challenge_id, otp, login_only=False):
         _check_phone_sign_in_user(user)
         registration = get_registration_status(sub)
         sub.record_provider_status(registration)
-        if registration in SIGN_IN_STATUSES:
+        if allows_app_entry(registration):
             if challenge.linked_user_id and user.pk != challenge.linked_user_id:
                 raise FlowError('This number belongs to another account.', 'number_linked', 409)
             if not sub.user_id and user and Subscription.objects.filter(user=user).exclude(pk=sub.pk).exists():
@@ -285,8 +285,8 @@ def verify_otp(challenge_id, otp, login_only=False):
             challenge.save(update_fields=['verified_at'])
         sub.save()
 
-    if registration not in SIGN_IN_STATUSES:
-        if registration == 'UNREGISTERED' and challenge.mode == OtpChallenge.Mode.LOGIN:
+    if not allows_app_entry(registration):
+        if registration == 'UNREGISTERED':
             raise _no_subscription()
         return None
 
