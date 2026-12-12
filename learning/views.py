@@ -13,7 +13,7 @@ import io
 from .models import Domain, Course, SubCourse, Flashcard, MCQQuestion, MCQOption, Enrollment, Banner, LearningTree
 from django.db.models import Q
 from django.db import transaction
-from subscriptions.permissions import HasLearningAccess, has_learning_access
+from subscriptions.permissions import HasLearningAccess
 from .serializers import (
     DomainSerializer, CourseSerializer, SubCourseSerializer, FlashcardSerializer,
     MCQQuestionSerializer, MCQOptionSerializer, ShopCourseSerializer, BannerSerializer,
@@ -140,8 +140,6 @@ class ReadOnlyCourseViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        if not has_learning_access(self.request.user):
-            queryset = queryset.filter(subcourses__is_free=True, subcourses__is_active=True).distinct()
         domain_id = self.request.query_params.get('domain_id')
         if domain_id:
             queryset = queryset.filter(domain_id=domain_id)
@@ -154,11 +152,9 @@ class ReadOnlySubCourseViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        # Return all active subcourses so the app can display the curriculum for unpurchased courses
+        # Roadmap metadata is visible even when lesson content requires a subscription.
         queryset = SubCourse.objects.filter(is_active=True, course__is_active=True).order_by('priority')
-        if not has_learning_access(self.request.user):
-            queryset = queryset.filter(is_free=True)
-        
+
         course_id = self.request.query_params.get('course_id')
         if course_id:
             queryset = queryset.filter(course_id=course_id)
@@ -192,12 +188,6 @@ class ShopCourseViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Course.objects.filter(is_active=True).order_by('priority')
     serializer_class = ShopCourseSerializer
     permission_classes = [permissions.IsAuthenticated]
-
-    def get_queryset(self):
-        queryset = super().get_queryset()
-        if not has_learning_access(self.request.user):
-            queryset = queryset.filter(subcourses__is_free=True, subcourses__is_active=True).distinct()
-        return queryset
 
 
 class EnrollmentView(APIView):

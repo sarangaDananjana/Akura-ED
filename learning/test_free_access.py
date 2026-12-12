@@ -22,15 +22,28 @@ class FreeAccessTests(TestCase):
             MCQOption.objects.create(question=question, text='Correct', is_correct=True)
             Flashcard.objects.create(subcourse=unit, question_text=unit.title, answer='Answer')
 
-    def test_free_catalogue_and_content_hide_paid_lessons(self):
+    def test_free_users_get_the_full_active_roadmap_without_paid_content(self):
+        paid_only = Course.objects.create(title='History')
+        paid_unit = SubCourse.objects.create(course=paid_only, title='Paid-only lesson')
+        inactive_course = Course.objects.create(title='Draft course', is_active=False)
+        SubCourse.objects.create(course=inactive_course, title='Draft lesson', is_free=True)
+        SubCourse.objects.create(course=self.free.course, title='Hidden lesson', is_active=False)
+
+        for route in ('courses', 'shop/courses'):
+            response = self.client.get(f'/api/learning/{route}/')
+            self.assertEqual(response.status_code, 200)
+            self.assertCountEqual([item['id'] for item in response.data], [self.free.course_id, paid_only.pk])
         response = self.client.get('/api/learning/subcourses/')
-        self.assertEqual([item['id'] for item in response.data], [self.free.pk])
-        self.assertEqual(self.client.get(f'/api/learning/subcourses/{self.paid.pk}/').status_code, 404)
-        for endpoint in ('flashcards', 'mcqs'):
+        self.assertCountEqual([item['id'] for item in response.data], [self.free.pk, self.paid.pk, paid_unit.pk])
+        detail = self.client.get(f'/api/learning/subcourses/{self.paid.pk}/')
+        self.assertEqual(detail.status_code, 200)
+        self.assertFalse(detail.data['is_free'])
+        for endpoint, item in (('flashcards', self.paid.flashcards.first()), ('mcqs', self.paid.mcqs.first())):
             response = self.client.get(f'/api/learning/{endpoint}/')
             self.assertEqual([item['subcourse'] for item in response.data], [self.free.pk])
             response = self.client.get(f'/api/learning/{endpoint}/?subcourse_id={self.paid.pk}')
             self.assertEqual(response.data, [])
+            self.assertEqual(self.client.get(f'/api/learning/{endpoint}/{item.pk}/').status_code, 404)
 
     def test_free_quiz_works_and_paid_quiz_cannot_be_started_or_submitted_offline(self):
         response = self.client.post('/api/learning/api/quiz/start', {'quizId': f'subcourse_{self.free.pk}'}, format='json')
@@ -48,16 +61,18 @@ class FreeAccessTests(TestCase):
         self.assertEqual(review(self.free, 'free_batch_1234').status_code, 200)
         self.assertEqual(review(self.paid, 'paid_batch_1234').status_code, 403)
 
-    def test_payment_unlocks_both_and_expiry_hides_paid_again(self):
+    def test_payment_unlocks_content_and_expiry_leaves_the_roadmap_visible(self):
         sub = self.sub
         sub.paid_through = timezone.now() + timedelta(hours=12)
         sub.renewal_enabled = True
         sub.save()
-        self.assertEqual(len(self.client.get('/api/learning/subcourses/').data), 2)
+        self.assertEqual(len(self.client.get('/api/learning/flashcards/').data), 2)
         sub.paid_through = timezone.now() - timedelta(seconds=1)
         sub.save()
         self.user.refresh_from_db()
-        self.assertEqual([row['id'] for row in self.client.get('/api/learning/subcourses/').data], [self.free.pk])
+        self.assertEqual(len(self.client.get('/api/learning/subcourses/').data), 2)
+        content = self.client.get('/api/learning/flashcards/').data
+        self.assertEqual([row['subcourse'] for row in content], [self.free.pk])
 
     def test_registered_insufficient_balance_is_reported_without_granting_access(self):
         sub = self.sub
